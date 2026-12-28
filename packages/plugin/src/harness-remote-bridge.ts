@@ -973,18 +973,26 @@ export class HarnessRemoteBridge {
     if (this.streams.size >= MAX_ACTIVE_STREAMS) {
       throw new RpcError('RATE_LIMITED', 'Too many Harness Remote streams are open.', undefined, true)
     }
+    const historyFollow = params.endpoint === 'session/follow'
+    const resume = historyFollow ? takeFollowResume(params.payload) : undefined
+    const sessionId = historyFollow ? journalSessionId(params.payload) : undefined
     this.lifetime.signal.throwIfAborted()
     const controller = new AbortController()
     const signal = AbortSignal.any([this.lifetime.signal, controller.signal])
     this.streams.set(params.streamId, { controller, hive: hive !== undefined })
     let source: AsyncIterable<unknown>
+    let sinceSeq: number | undefined
     try {
-      let payload = normalizeWorkspaceChangesPayload(params.endpoint, params.payload, this.harnessVersion)
+      let payload = normalizeWorkspaceChangesPayload(params.endpoint, resume?.payload ?? params.payload, this.harnessVersion)
       const messageFileWatch = params.endpoint === 'workspaceFiles/changes' && isMessageFilePath(typertArgsEnvelope(record(payload)).path)
       if (messageFileWatch) {
         payload = await this.resolveMessageFilePayload(payload, params.endpoint, signal)
       }
-      const virtualSource = hive?.watch(params.payload, signal) ?? await this.codexWorkspace?.open(params.endpoint, params.payload, signal)
+      const virtualSource = hive?.watch(params.payload, signal)
+        ?? await this.codexWorkspace?.open(params.endpoint, resume?.payload ?? params.payload, signal)
+      // Tool filtering may remove durable events and requires the whole window
+      // to decide which tool pairs to keep. Only resume an unfiltered journal.
+      if (virtualSource === undefined && !(this.compactHistoryEnabled && this.filterHistoryTools)) sinceSeq = resume?.sinceSeq
       if (virtualSource === undefined && params.endpoint === 'workspaceFiles/changes' && !messageFileWatch
         && this.resolveWorkspaceRoot !== undefined) {
         payload = await this.assertNativeWorkspaceFileCall(params.endpoint, payload, signal)
@@ -1002,8 +1010,6 @@ export class HarnessRemoteBridge {
     if (params.endpoint === 'dsBot/feed' && this.botAllowed) source = this.authorizedBotFeed(source)
     if (params.endpoint === '$events') source = this.remoteEventsWithFallback(source, signal)
     if (params.endpoint === 'terminal/watch') source = this.terminal.watch(params.payload, source)
-    const historyFollow = params.endpoint === 'session/follow'
-    const sessionId = historyFollow ? journalSessionId(params.payload) : undefined
     void this.pump(
       params.streamId,
       source,
@@ -1012,6 +1018,7 @@ export class HarnessRemoteBridge {
       params.transferFrames,
       params.endpoint === '$events',
       sessionId,
+      sinceSeq,
     )
     return { opened: true, streamId: params.streamId }
   }
@@ -1193,6 +1200,7 @@ export class HarnessRemoteBridge {
     transferFrames = false,
     forwardedEvents = false,
     sessionId?: string,
+    sinceSeq?: number,
   ): Promise<void> {
     let reason: HarnessRemoteStreamClosedData['reason'] = 'completed'
     let failure: HarnessRemoteStreamClosedData['failure']
@@ -1218,8 +1226,10 @@ export class HarnessRemoteBridge {
     try {
       let eventClientId: string | undefined
       let followSessionId = sessionId
-      for await (const value of source) {
+      for await (const item of source) {
         if (signal.aborted) break
+        const value = sinceSeq !== undefined && sessionId !== undefined ? resumeFollowSnapshot(item, sessionId, sinceSeq) : item
+        sinceSeq = undefined // Only the first item can be the authoritative opening cut.
         if (sessionId !== undefined) this.messageFiles.observe(sessionId, value)
         if (historyFollow && isRecord(value)) {
           if (followSessionId === undefined && value.type === 'snapshot' && isRecord(value.header)) {
@@ -1658,6 +1668,35 @@ function journalSessionId(payload: unknown): string | undefined {
   const address = args.request.address
   return isRecord(address) && address.kind === 'session' && typeof address.sessionId === 'string'
     ? address.sessionId : undefined
+}
+
+/** Remote owns the optional cursor; native Typert receives its original request shape. */
+function takeFollowResume(payload: unknown): { payload: unknown; sinceSeq?: number } | undefined {
+  if (!isPlainRecord(payload) || !isPlainRecord(payload.args) || !isPlainRecord(payload.args.request)
+    || !Object.hasOwn(payload.args.request, 'sinceSeq')) return undefined
+  const { sinceSeq, ...request } = payload.args.request
+  return {
+    payload: { ...payload, args: { ...payload.args, request } },
+    ...(typeof sinceSeq === 'number' && Number.isSafeInteger(sinceSeq) && sinceSeq > 0 ? { sinceSeq } : {}),
+  }
+}
+
+/** Trim only when the native snapshot still contains the anchor and all following events. */
+function resumeFollowSnapshot(value: unknown, sessionId: string, sinceSeq: number): unknown {
+  if (!isRecord(value) || value.type !== 'snapshot' || !isRecord(value.header) || value.header.id !== sessionId
+    || typeof value.cursor !== 'number' || !Number.isSafeInteger(value.cursor) || value.cursor < sinceSeq
+    || !Array.isArray(value.records)) return value
+  let previous = -1
+  let cut: number | undefined
+  for (const [index, entry] of value.records.entries()) {
+    const seq = isRecord(entry) && isRecord(entry.event) ? entry.event.seq : undefined
+    if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq <= previous || seq > value.cursor
+      || (cut !== undefined && seq !== previous + 1)) return value
+    if (seq === sinceSeq) cut = index + 1
+    previous = seq
+  }
+  if (cut === undefined || previous !== value.cursor) return value
+  return { ...value, records: value.records.slice(cut), resumedFromSeq: sinceSeq }
 }
 
 function isPathOutside(rel: string): boolean {

@@ -1311,6 +1311,13 @@ stream id、取消和断开清理均按 `connectionId` 隔离。
 普通会话和 fork 会话使用 `{ kind: 'session', sessionId }`。`parentSessionId` 也表示 fork
 来源，不能单独作为 subagent 判据；Host 的 origin/parent 校验失败不得通过地址降级绕过。
 
+已在本机保存普通 Harness 会话正文的 Client 可在 `session/follow` 的 `payload.args.request`
+中附加正安全整数 `sinceSeq`。Remote 桥在请求原生 Host 之前移除该字段；若首帧包含该序号且
+从该序号到 snapshot 的 `cursor` 连续，桥仅发送其后的 `records`，并在同一 snapshot 中返回
+`resumedFromSeq: sinceSeq`。无新增时 `records` 为空；原游标、投影、流式基线和分页字段保持不变。
+若没有有效锚点、事件不连续或无法使用此优化，则返回原有首帧且不设 `resumedFromSeq`。
+Client 仅在确认应答与本机缓存匹配时拼接正文；同一日志序号被重新使用时，序号本身不能验证旧正文未改写。
+
 Host 对每个 item 发送 `harness.remote.frame`：
 
 ```json

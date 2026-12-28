@@ -15,6 +15,63 @@ import { createRpcRequest, decodeMessage, encodeMessage, HARNESS_API_TRANSFER_CH
 import { createWorkspaceFixture } from './workspace-fixture.js'
 
 describe('HarnessRemoteBridge', () => {
+  it('resumes native session/follow before sending the opening frame over Remote', async () => {
+    const entry = (seq: number, text: string) => ({ type: 'event', event: { seq, type: 'user/message', time: seq, data: { text } } })
+    const old = entry(10, 'cached history')
+    const fresh = entry(11, 'new history')
+    const live = entry(12, 'live history')
+    const snapshot = {
+      type: 'snapshot', header: { id: 'session-1' }, cursor: 11, records: [old, fresh], hasMore: true,
+      assistantStream: { revision: 3 }, projections: { asOfSeq: 11, values: {} },
+    }
+    const open = vi.fn(async () => (async function* () { yield snapshot; yield live })())
+    const publish = vi.fn(async () => undefined)
+    const bridge = new HarnessRemoteBridge(gateway({ open }), publish)
+    const request = { address: { kind: 'session', sessionId: 'session-1' }, assistantStream: true, activate: true, maxMessages: 500 }
+    await bridge.openStream({ streamId: 'resume', endpoint: 'session/follow', payload: { args: { request: { ...request, sinceSeq: 10 } } } })
+    await vi.waitFor(() => expect(publish).toHaveBeenCalledWith('harness.remote.stream.closed', { streamId: 'resume', reason: 'completed' }))
+    expect(open).toHaveBeenCalledWith('session/follow', { args: { request } }, expect.any(AbortSignal))
+    expect(publish).toHaveBeenNthCalledWith(1, 'harness.remote.frame', {
+      streamId: 'resume', hasValue: true, value: { ...snapshot, resumedFromSeq: 10, records: [fresh] },
+    })
+    expect(publish).toHaveBeenNthCalledWith(2, 'harness.remote.frame', { streamId: 'resume', hasValue: true, value: live })
+    expect(snapshot.records).toEqual([old, fresh])
+  })
+
+  it.each([
+    { name: 'unchanged', sinceSeq: 11, cursor: 11, seqs: [9, 10, 11], resumed: true },
+    { name: 'no requested cursor', sinceSeq: undefined, cursor: 11, seqs: [10, 11], resumed: false },
+    { name: 'rewound history', sinceSeq: 12, cursor: 11, seqs: [10, 11], resumed: false },
+    { name: 'anchor outside the window', sinceSeq: 9, cursor: 11, seqs: [10, 11], resumed: false },
+    { name: 'gap in the suffix', sinceSeq: 9, cursor: 11, seqs: [9, 11], resumed: false },
+    { name: 'last event missing', sinceSeq: 9, cursor: 11, seqs: [9, 10], resumed: false },
+    { name: 'duplicate events', sinceSeq: 10, cursor: 11, seqs: [10, 11, 11], resumed: false },
+    { name: 'non-positive cursor', sinceSeq: 0, cursor: 11, seqs: [10, 11], resumed: false },
+    { name: 'non-numeric cursor', sinceSeq: '10', cursor: 11, seqs: [10, 11], resumed: false },
+    { name: 'unrepresentable cursor', sinceSeq: 2 ** 53, cursor: 11, seqs: [10, 11], resumed: false },
+    { name: 'another journal id', sinceSeq: 10, cursor: 11, seqs: [10, 11], resumed: false, snapshotId: 'other' },
+    { name: 'compact tools', sinceSeq: 10, cursor: 11, seqs: [10, 11], resumed: false, filter: true },
+  ])('keeps ordinary session/follow wire behavior: $name', async ({ sinceSeq, cursor, seqs, resumed, snapshotId, filter }) => {
+    const snapshot = {
+      type: 'snapshot', header: { id: snapshotId ?? 'session-1' }, cursor, hasMore: true,
+      records: seqs.map(seq => ({ type: 'event', event: { seq, type: 'session/title', time: seq, data: { title: `row ${seq}` } } })),
+    }
+    const open = vi.fn(async () => (async function* () { yield snapshot })())
+    const publish = vi.fn(async () => undefined)
+    const bridge = new HarnessRemoteBridge(gateway({ open }), publish)
+    bridge.compactHistoryEnabled = filter === true
+    bridge.filterHistoryTools = filter === true
+    const request = { address: { kind: 'session', sessionId: 'session-1' } }
+    const payload = { args: { request: { ...request, ...(sinceSeq === undefined ? {} : { sinceSeq }) } } }
+    await bridge.openStream({ streamId: 'resume', endpoint: 'session/follow', payload })
+    await vi.waitFor(() => expect(publish).toHaveBeenCalledWith('harness.remote.stream.closed', { streamId: 'resume', reason: 'completed' }))
+    expect(open).toHaveBeenCalledWith('session/follow', { args: { request } }, expect.any(AbortSignal))
+    expect(publish).toHaveBeenNthCalledWith(1, 'harness.remote.frame', {
+      streamId: 'resume', hasValue: true, value: resumed ? { ...snapshot, resumedFromSeq: sinceSeq, records: [] } : snapshot,
+    })
+    if (sinceSeq !== undefined) expect(payload.args.request.sinceSeq).toBe(sinceSeq)
+  })
+
   it('uses the logged official proposal and returns Core receipts without a second mutation', async () => {
     const name = '@deepseek-ai/dsh-cua-bundle'
     const card = { cardId: 'msg', action: 'enable_official_plugin', details: { name } }

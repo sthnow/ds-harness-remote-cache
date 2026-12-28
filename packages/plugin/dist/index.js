@@ -76903,7 +76903,7 @@ function parseIpv6(value) {
 }
 
 // packages/plugin/src/version.ts
-var PLUGIN_VERSION = "0.6.12";
+var PLUGIN_VERSION = "0.6.13-cache.1";
 
 // packages/plugin/src/server-api.ts
 var TERMINAL_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
@@ -136463,18 +136463,23 @@ var HarnessRemoteBridge = class {
     if (this.streams.size >= MAX_ACTIVE_STREAMS3) {
       throw new RpcError("RATE_LIMITED", "Too many Harness Remote streams are open.", void 0, true);
     }
+    const historyFollow = params.endpoint === "session/follow";
+    const resume = historyFollow ? takeFollowResume(params.payload) : void 0;
+    const sessionId = historyFollow ? journalSessionId(params.payload) : void 0;
     this.lifetime.signal.throwIfAborted();
     const controller = new AbortController();
     const signal = AbortSignal.any([this.lifetime.signal, controller.signal]);
     this.streams.set(params.streamId, { controller, hive: hive !== void 0 });
     let source;
+    let sinceSeq;
     try {
-      let payload = normalizeWorkspaceChangesPayload(params.endpoint, params.payload, this.harnessVersion);
+      let payload = normalizeWorkspaceChangesPayload(params.endpoint, resume?.payload ?? params.payload, this.harnessVersion);
       const messageFileWatch = params.endpoint === "workspaceFiles/changes" && isMessageFilePath(typertArgsEnvelope(record14(payload)).path);
       if (messageFileWatch) {
         payload = await this.resolveMessageFilePayload(payload, params.endpoint, signal);
       }
-      const virtualSource = hive?.watch(params.payload, signal) ?? await this.codexWorkspace?.open(params.endpoint, params.payload, signal);
+      const virtualSource = hive?.watch(params.payload, signal) ?? await this.codexWorkspace?.open(params.endpoint, resume?.payload ?? params.payload, signal);
+      if (virtualSource === void 0 && !(this.compactHistoryEnabled && this.filterHistoryTools)) sinceSeq = resume?.sinceSeq;
       if (virtualSource === void 0 && params.endpoint === "workspaceFiles/changes" && !messageFileWatch && this.resolveWorkspaceRoot !== void 0) {
         payload = await this.assertNativeWorkspaceFileCall(params.endpoint, payload, signal);
       }
@@ -136489,8 +136494,6 @@ var HarnessRemoteBridge = class {
     if (params.endpoint === "dsBot/feed" && this.botAllowed) source = this.authorizedBotFeed(source);
     if (params.endpoint === "$events") source = this.remoteEventsWithFallback(source, signal);
     if (params.endpoint === "terminal/watch") source = this.terminal.watch(params.payload, source);
-    const historyFollow = params.endpoint === "session/follow";
-    const sessionId = historyFollow ? journalSessionId(params.payload) : void 0;
     void this.pump(
       params.streamId,
       source,
@@ -136498,7 +136501,8 @@ var HarnessRemoteBridge = class {
       historyFollow,
       params.transferFrames,
       params.endpoint === "$events",
-      sessionId
+      sessionId,
+      sinceSeq
     );
     return { opened: true, streamId: params.streamId };
   }
@@ -136650,7 +136654,7 @@ var HarnessRemoteBridge = class {
       yield frame;
     }
   }
-  async pump(streamId, source, signal, historyFollow = false, transferFrames = false, forwardedEvents = false, sessionId) {
+  async pump(streamId, source, signal, historyFollow = false, transferFrames = false, forwardedEvents = false, sessionId, sinceSeq) {
     let reason = "completed";
     let failure4;
     let closedNotified = false;
@@ -136673,8 +136677,10 @@ var HarnessRemoteBridge = class {
     try {
       let eventClientId;
       let followSessionId = sessionId;
-      for await (const value of source) {
+      for await (const item of source) {
         if (signal.aborted) break;
+        const value = sinceSeq !== void 0 && sessionId !== void 0 ? resumeFollowSnapshot(item, sessionId, sinceSeq) : item;
+        sinceSeq = void 0;
         if (sessionId !== void 0) this.messageFiles.observe(sessionId, value);
         if (historyFollow && isRecord32(value)) {
           if (followSessionId === void 0 && value.type === "snapshot" && isRecord32(value.header)) {
@@ -137042,6 +137048,27 @@ function journalSessionId(payload) {
   }
   const address2 = args.request.address;
   return isRecord32(address2) && address2.kind === "session" && typeof address2.sessionId === "string" ? address2.sessionId : void 0;
+}
+function takeFollowResume(payload) {
+  if (!isPlainRecord4(payload) || !isPlainRecord4(payload.args) || !isPlainRecord4(payload.args.request) || !Object.hasOwn(payload.args.request, "sinceSeq")) return void 0;
+  const { sinceSeq, ...request2 } = payload.args.request;
+  return {
+    payload: { ...payload, args: { ...payload.args, request: request2 } },
+    ...typeof sinceSeq === "number" && Number.isSafeInteger(sinceSeq) && sinceSeq > 0 ? { sinceSeq } : {}
+  };
+}
+function resumeFollowSnapshot(value, sessionId, sinceSeq) {
+  if (!isRecord32(value) || value.type !== "snapshot" || !isRecord32(value.header) || value.header.id !== sessionId || typeof value.cursor !== "number" || !Number.isSafeInteger(value.cursor) || value.cursor < sinceSeq || !Array.isArray(value.records)) return value;
+  let previous = -1;
+  let cut;
+  for (const [index, entry2] of value.records.entries()) {
+    const seq = isRecord32(entry2) && isRecord32(entry2.event) ? entry2.event.seq : void 0;
+    if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq <= previous || seq > value.cursor || cut !== void 0 && seq !== previous + 1) return value;
+    if (seq === sinceSeq) cut = index + 1;
+    previous = seq;
+  }
+  if (cut === void 0 || previous !== value.cursor) return value;
+  return { ...value, records: value.records.slice(cut), resumedFromSeq: sinceSeq };
 }
 function isPathOutside3(rel) {
   if (rel === ".." || isAbsolute16(rel)) return true;
