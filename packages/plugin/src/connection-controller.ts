@@ -7,6 +7,7 @@ import {
 } from '@ds-harness-remote/protocol'
 import type { IdentityStore } from './identity-store.js'
 import type { SafeLogger } from './logging.js'
+import { dequeueTime, RemoteTrafficDiagnostics, trackDequeue, type TrafficRequest } from './remote-traffic-diagnostics.js'
 import type { RpcRouter } from './rpc-router.js'
 import type { AuthenticatedPeerChannel } from './types.js'
 
@@ -14,10 +15,12 @@ interface ActiveConnection {
   channel: AuthenticatedPeerChannel
   router: RpcRouter
   unsubscribe: () => void
+  diagnostics?: RemoteTrafficDiagnostics
 }
 
 export interface PeerConnectionContext {
   peerIdentityKey?: string
+  membershipId?: string
   sameLinkIpv6Endpoints?: AuthenticatedPeerChannel['sameLinkIpv6Endpoints']
   lanWebAddress?: AuthenticatedPeerChannel['lanWebAddress']
   memberRelayUpload?: () => boolean
@@ -103,13 +106,14 @@ export class ConnectionController {
     }
 
     const router = this.createRouter(
-      { connectionId, peerDeviceId: channel.peerDeviceId, peerIdentityKey: channel.peerIdentityKey, memberRelayUpload: () => channel.memberRelayUpload === true, transportMode: () => channel.mode, enableLargeSecureMessages: channel.enableLargeSecureMessages?.bind(channel), maxSecureMessageBytes: () => channel.maxSecureMessageBytes ?? MAX_SECURE_MESSAGE_BYTES, sameLinkIpv6Endpoints: channel.sameLinkIpv6Endpoints?.bind(channel), lanWebAddress: channel.lanWebAddress?.bind(channel), createTransportUpgradeHost: channel.createTransportUpgradeHost?.bind(channel) },
+      { connectionId, peerDeviceId: channel.peerDeviceId, peerIdentityKey: channel.peerIdentityKey, membershipId: channel.security.membershipId, memberRelayUpload: () => channel.memberRelayUpload === true, transportMode: () => channel.mode, enableLargeSecureMessages: channel.enableLargeSecureMessages?.bind(channel), maxSecureMessageBytes: () => channel.maxSecureMessageBytes ?? MAX_SECURE_MESSAGE_BYTES, sameLinkIpv6Endpoints: channel.sameLinkIpv6Endpoints?.bind(channel), lanWebAddress: channel.lanWebAddress?.bind(channel), createTransportUpgradeHost: channel.createTransportUpgradeHost?.bind(channel) },
       (message, encoded) => this.sendTo(connectionId, channel, message, encoded),
     )
     const connection: ActiveConnection = {
       channel,
       router,
       unsubscribe: () => undefined,
+      diagnostics: this.logger === undefined || channel.sendEncoded === undefined ? undefined : new RemoteTrafficDiagnostics(this.logger),
     }
     this.active.set(connectionId, connection)
     try {
@@ -191,14 +195,17 @@ export class ConnectionController {
 
   private async handle(connection: ActiveConnection, message: RemoteMessage): Promise<void> {
     if (!this.isActive(connection)) return
+    const traffic = connection.diagnostics?.request(message)
     try {
       const response = await connection.router.handle(message)
+      if (traffic) traffic.rpcFinishedAt = performance.now()
       if (!this.isActive(connection)) return
       const encodedResponse = encodeMessage(response)
       const limit = connection.channel.maxSecureMessageBytes ?? MAX_SECURE_MESSAGE_BYTES
       if (encodedResponse.byteLength <= limit) {
-        await this.deliverToChannel(connection.channel, response, encodedResponse)
+        await this.deliverToChannel(connection, response, encodedResponse, traffic)
       } else {
+        connection.diagnostics?.recordOversized()
         const endpoint = extractEndpoint(message)
         this.logger?.warn('host response exceeds secure channel', {
           endpoint,
@@ -212,9 +219,10 @@ export class ConnectionController {
           { maxBytes: limit },
           true,
         )
-        await connection.channel.send(outbound)
+        await this.deliverToChannel(connection, outbound, undefined, traffic)
       }
     } catch (error) {
+      connection.diagnostics?.recordSendFailure()
       this.logger?.warn('peer message handling failed; disconnecting', {
         peerDeviceId: shortId(connection.channel.peerDeviceId),
         reason: diagnosticReason(error),
@@ -236,9 +244,15 @@ export class ConnectionController {
     await this.sendConnection(connection, message, encoded)
   }
 
-  private async deliverToChannel(channel: AuthenticatedPeerChannel, message: RemoteMessage, encoded?: Uint8Array): Promise<void> {
+  private async deliverToChannel(connection: ActiveConnection, message: RemoteMessage, encoded?: Uint8Array, traffic?: TrafficRequest): Promise<void> {
+    const { channel, diagnostics } = connection
+    // Production send() already delegates to sendEncoded(); reuse exactly the bytes we count.
+    if (encoded === undefined && diagnostics?.active) encoded = encodeMessage(message)
+    const sendStartedAt = diagnostics?.active ? performance.now() : undefined
     if (encoded !== undefined && channel.sendEncoded !== undefined) {
+      if (sendStartedAt !== undefined) trackDequeue(encoded)
       await channel.sendEncoded(message, encoded)
+      diagnostics?.recordAccepted(message, encoded.byteLength, traffic, sendStartedAt, dequeueTime(encoded))
     } else {
       await channel.send(message)
     }
@@ -249,8 +263,9 @@ export class ConnectionController {
       throw new Error('peer channel is not active')
     }
     try {
-      await this.deliverToChannel(connection.channel, message, encoded)
+      await this.deliverToChannel(connection, message, encoded)
     } catch (error) {
+      connection.diagnostics?.recordSendFailure()
       this.logger?.warn('peer send failed; disconnecting', {
         peerDeviceId: shortId(connection.channel.peerDeviceId),
         messageType: message.type,
@@ -267,6 +282,7 @@ export class ConnectionController {
     detail?: ConnectionCloseDetail,
   ): Promise<void> {
     if (!this.isActive(connection)) return
+    connection.diagnostics?.flush()
     this.active.delete(connection.channel.security.connectionId)
     connection.unsubscribe()
     try {

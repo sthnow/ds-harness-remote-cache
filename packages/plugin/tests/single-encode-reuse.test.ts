@@ -164,6 +164,27 @@ function setupAcpSession(channel: ServerNoiseChannel, connectionId: string, sess
 }
 
 describe('single encodeMessage reuse on Host hot paths', () => {
+  it('observes the actual secure-channel dequeue before transmit', async () => {
+    const { wrappedChannel, decoded, pushIncoming, dispose } = createNoiseChannelPair('queue-test')
+    const logger = silentLogger()
+    const info = vi.spyOn(logger, 'info')
+    const controller = new ConnectionController({ isTrusted: () => true } as unknown as IdentityStore,
+      () => ({ handle: async (request: RemoteMessage) => createRpcResponse(request.id, { ok: true, value: { items: [] } }),
+        closePeerStreams: vi.fn(async () => undefined) } as unknown as RpcRouter), logger)
+    try {
+      await controller.accept(wrappedChannel)
+      pushIncoming(createRpcRequest('harness.remote.call', { endpoint: 'session/list', payload: { args: {} } }))
+      await vi.waitFor(() => expect(decoded).toHaveLength(1))
+      await controller.close()
+      expect(info).toHaveBeenCalledWith('host remote traffic summary', expect.objectContaining({
+        sessionTiming: expect.objectContaining({ sessionList: expect.objectContaining({ queueSamples: 1, maxQueueMs: expect.any(Number) }) }),
+      }))
+    } finally {
+      await controller.close()
+      await dispose()
+    }
+  })
+
   beforeEach(() => {
     encodeMessageSpy.mockClear()
   })

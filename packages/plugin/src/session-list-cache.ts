@@ -1,9 +1,15 @@
-import type { SessionListArchivedFilter } from '@ds-harness-remote/protocol'
+import { createHash, randomUUID } from 'node:crypto'
+import type { SessionListArchivedFilter, SessionListSyncRequest } from '@ds-harness-remote/protocol'
 import { RpcError } from './safe-error.js'
 import type { LocalTypertGateway, TypertRpcResult } from './typert-gateway-contract.js'
 
 export const DEFAULT_SESSION_LIST_CACHE_TTL_MS = 30_000
 export const DEFAULT_SESSION_LIST_SCAN_TIMEOUT_MS = 60_000
+const RECENT_SESSION_LIST_REUSE_MS = 2_000
+const CATALOG_REVALIDATE_MS = 120_000
+const CATALOG_REFRESH_QUIET_MS = 500
+const CATALOG_REFRESH_MIN_INTERVAL_MS = 15_000
+const MAX_CATALOG_SNAPSHOT_BYTES = 8 * 1024 * 1024
 
 export type SessionListCacheStatus = 'hit' | 'coalesced' | 'miss'
 export type ReadArchivedSessionIds = () => readonly string[] | undefined
@@ -29,6 +35,8 @@ export interface SessionListLookupResult {
   scannedCount: number
   returnedCount: number
   scanDurationMs: number
+  syncFrom?: 'recent-scan' | 'event-snapshot' | 'scan' | 'in-flight-scan'
+  diffDurationMs?: number
 }
 
 export interface HostSessionListCacheOptions {
@@ -37,6 +45,11 @@ export interface HostSessionListCacheOptions {
   now?: () => number
   monotonicNow?: () => number
   readArchivedSessionIds?: ReadArchivedSessionIds
+}
+
+export interface SessionListPeer {
+  identity: string
+  afterEpoch: number
 }
 
 interface SessionListProjectionEntry {
@@ -50,10 +63,22 @@ interface SessionListScanOutcome {
   scannedCount: number
   scanDurationMs: number
   projections: Map<string, SessionListProjectionEntry>
+  ownedRows?: true
 }
 
 interface CachedSessionList extends SessionListScanOutcome {
   expiresAt: number
+  epoch: number
+  completedAt: number
+  catalogGeneration: number
+}
+
+interface SessionListCatalogSnapshot {
+  outcome: SessionListScanOutcome
+  epoch: number
+  validatedAt: number
+  bytes: number
+  archiveRegistryAvailable: boolean
 }
 
 interface InFlightSessionListScan {
@@ -65,6 +90,12 @@ interface InFlightSessionListScan {
   timer?: ReturnType<typeof setTimeout>
   controller: AbortController
   promise: Promise<SessionListScanOutcome>
+}
+
+interface SessionListRevision {
+  scope: string
+  expiresAt: number
+  rows: Map<string, string>
 }
 
 const SESSION_PROJECTION_WHITELIST = new Set([
@@ -119,6 +150,8 @@ const MAX_UNKNOWN_PROJECTION_BYTES = 4096
  * client lists as roots instead of failing the listing.
  */
 const SESSION_LIST_ROW_BUDGET = 2_048
+const REVISION_TTL_MS = 30 * 60_000
+const MAX_REVISIONS = 32
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -406,6 +439,25 @@ function extractSessionRows(result: TypertRpcResult): unknown[] {
   return Array.isArray(result.value) ? result.value : []
 }
 
+function validSessionListRows(items: unknown[]): boolean {
+  const ids = new Set<string>()
+  for (const item of items) {
+    if (!isRecord(item) || typeof item.sessionId !== 'string') return false
+    const id = item.sessionId.trim()
+    if (id.length === 0 || id.length > 512 || ids.has(id)) return false
+    ids.add(id)
+  }
+  return true
+}
+
+function isCompleteSessionListResult(result: TypertRpcResult, scannedCount: number): boolean {
+  if (!result || result.ok !== true || result.attachments?.length
+    || !isRecord(result.value) || Object.keys(result.value).length !== 1) return false
+  return Array.isArray(result.value.items)
+    && result.value.items.length === scannedCount
+    && validSessionListRows(result.value.items)
+}
+
 export function countSessionListRows(result: TypertRpcResult): number {
   return extractSessionRows(result).length
 }
@@ -454,6 +506,17 @@ export class HostSessionListCache {
   private minValidEpoch = 0
   private readonly cached = new Map<DefaultSessionListPayloadKey, CachedSessionList>()
   private readonly inFlight = new Map<DefaultSessionListPayloadKey, InFlightSessionListScan>()
+  private syncAfterEpoch = 0
+  private readonly latestScan = new Map<DefaultSessionListPayloadKey, number>()
+  private readonly revisions = new Map<string, SessionListRevision>()
+  private readonly catalogSnapshots = new Map<DefaultSessionListPayloadKey, SessionListCatalogSnapshot>()
+  private readonly catalogFingerprints = new WeakMap<TypertRpcResult, Map<string, string>>()
+  private readonly rowFingerprints = new WeakMap<object, string>()
+  private catalogTracking = false
+  private catalogGeneration = 0
+  private keepCatalogWarmUntil = 0
+  private nextCatalogRefreshAt = 0
+  private catalogRefresh?: ReturnType<typeof setTimeout>
 
   constructor(
     private readonly localGateway?: LocalTypertGateway,
@@ -595,15 +658,170 @@ export class HostSessionListCache {
     }
   }
 
+  /** Only a matching revision may use the monitored cut from before this connection. */
+  bindPeer(input: { peerDeviceId?: string; peerIdentityKey?: string; membershipId?: string }): SessionListPeer | undefined {
+    const { peerDeviceId, peerIdentityKey, membershipId } = input
+    if (!peerDeviceId || !peerIdentityKey || !membershipId) return undefined
+    const identity = createHash('sha256')
+      .update(JSON.stringify([peerDeviceId, peerIdentityKey, membershipId]))
+      .digest('base64url')
+    return { identity, afterEpoch: this.epoch }
+  }
+
+  /** Revalidate the catalogue; the ordinary lookup TTL is not a freshness guarantee. */
+  async sync(
+    payload: unknown,
+    signal: AbortSignal,
+    peer: SessionListPeer,
+    request: SessionListSyncRequest,
+  ): Promise<SessionListLookupResult> {
+    signal.throwIfAborted()
+    const key = defaultSessionListPayloadKey(payload)
+    if (key === undefined || this.closed) {
+      throw new RpcError('INVALID_MESSAGE', 'A canonical list and authenticated peer are required.')
+    }
+    if (key === '_request' && this.catalogTracking) {
+      this.keepCatalogWarmUntil = this.monotonicNow() + CATALOG_REVALIDATE_MS
+    }
+    const warm = this.catalogSnapshots.get(key)
+    const baseline = request.revision === undefined ? undefined : this.revisions.get(request.revision)
+    const now = this.monotonicNow()
+    if (this.catalogTracking && warm !== undefined && baseline?.scope === `${peer.identity}:${key}`
+      && baseline.expiresAt > now && warm.epoch >= (this.latestScan.get(key) ?? 0)
+      && now - warm.validatedAt < CATALOG_REVALIDATE_MS) {
+      // Loss of the previously available archive authority is not "nothing archived".
+      const archivedIds = readArchivedSessionIdsSafe(this.readArchivedSessionIds)
+      if (!warm.archiveRegistryAvailable || archivedIds !== undefined) {
+        return this.syncOutcome(warm.outcome, key, peer, request, 'hit', 'event-snapshot', archivedIds)
+      }
+      this.invalidate()
+    }
+    const cached = this.readValidCache(key)
+    if (cached !== undefined && cached.epoch > Math.max(peer.afterEpoch, this.syncAfterEpoch)
+      && cached.epoch === this.latestScan.get(key)
+      && cached.catalogGeneration === this.catalogGeneration
+      && now - cached.completedAt < RECENT_SESSION_LIST_REUSE_MS) {
+      return this.syncOutcome(cached, key, peer, request, 'hit', 'recent-scan')
+    }
+    const waiter = this.createWaiterBudget(signal)
+    try {
+      for (;;) {
+        waiter.signal.throwIfAborted()
+        const existing = this.inFlight.get(key)
+        const join = existing !== undefined
+          && existing.epoch > Math.max(peer.afterEpoch, this.syncAfterEpoch)
+        const scan = join ? existing! : this.startScan(key, payload)
+        if (join) this.extendScanTimeout(scan)
+        let outcome: SessionListScanOutcome
+        try {
+          outcome = await waitWithSignal(scan.promise, waiter.signal)
+        } catch (error) {
+          if (!scan.timedOut || waiter.signal.aborted || this.closed) throw error
+          continue
+        }
+        waiter.signal.throwIfAborted()
+        if (scan.epoch <= this.syncAfterEpoch || scan.epoch !== this.latestScan.get(key) || scan.timedOut) continue
+        const snapshot = this.catalogSnapshots.get(key)
+        return this.syncOutcome(snapshot?.epoch === scan.epoch ? snapshot.outcome : outcome,
+          key, peer, request, join ? 'coalesced' : 'miss', join ? 'in-flight-scan' : 'scan')
+      }
+    } finally {
+      waiter.dispose()
+    }
+  }
+
+  private syncOutcome(
+    outcome: SessionListScanOutcome,
+    key: DefaultSessionListPayloadKey,
+    peer: SessionListPeer,
+    request: SessionListSyncRequest,
+    cache: SessionListCacheStatus,
+    syncFrom: NonNullable<SessionListLookupResult['syncFrom']>,
+    archivedIds?: readonly string[],
+  ): SessionListLookupResult {
+    const projected = syncFrom === 'event-snapshot' ? this.projectOutcome(outcome, 'all', { archivedIds }) : this.projectOutcome(outcome, 'all')
+    const diffStartedAt = this.monotonicNow()
+    const result = this.versionedResult(projected.result, outcome.scannedCount, key, peer, request, outcome.ownedRows === true)
+    return {
+      result, cache, syncFrom,
+      diffDurationMs: Math.round(this.monotonicNow() - diffStartedAt),
+      scannedCount: outcome.scannedCount,
+      returnedCount: countSessionListRows(result),
+      scanDurationMs: cache === 'hit' ? 0 : outcome.scanDurationMs,
+    }
+  }
+
+  /** Readiness is owned by the Host's passive observer, never by a remote peer. */
+  setCatalogTracking(active: boolean): void {
+    if (this.closed || active === this.catalogTracking) return
+    this.catalogTracking = active
+    if (!active) this.keepCatalogWarmUntil = 0
+    this.invalidateSync()
+  }
+
+  get tracksLocalCatalog(): boolean {
+    return this.catalogTracking
+  }
+
+  /** Unknown changes block warm publication, not the completion of an authoritative read. */
+  markCatalogDirty(): void {
+    if (this.closed) return
+    this.catalogGeneration += 1
+    this.catalogSnapshots.clear()
+    this.scheduleCatalogRefresh()
+  }
+
+  /** Only the local API's complete live SessionSummary is safe to upsert. */
+  observeCatalogSummary(input: unknown): void {
+    if (this.closed) return
+    const snapshots = [...this.catalogSnapshots]
+    const row = readCatalogSummary(input)
+    this.invalidate()
+    if (!this.catalogTracking || row === undefined) return
+    for (const [key, snapshot] of snapshots) {
+      if (this.monotonicNow() - snapshot.validatedAt >= CATALOG_REVALIDATE_MS) continue
+      const patched = patchCatalogSnapshot(snapshot, row, this.epoch)
+      if (patched !== undefined) this.catalogSnapshots.set(key, patched)
+    }
+  }
+
+  private scheduleCatalogRefresh(): void {
+    if (this.catalogRefresh !== undefined) clearTimeout(this.catalogRefresh)
+    this.catalogRefresh = undefined
+    if (this.closed || !this.catalogTracking || this.monotonicNow() >= this.keepCatalogWarmUntil) return
+    this.catalogRefresh = setTimeout(() => {
+      this.catalogRefresh = undefined
+      const key = '_request'
+      if (this.closed || !this.catalogTracking || this.monotonicNow() >= this.keepCatalogWarmUntil
+        || [...this.activeScans].some(scan => scan.key === key) || this.catalogSnapshots.has(key)) return
+      try {
+        // Only after a real versioned request; not a startup scan or a polling loop.
+        this.nextCatalogRefreshAt = this.monotonicNow() + CATALOG_REFRESH_MIN_INTERVAL_MS
+        this.startScan(key, { args: { _request: {} } })
+      } catch { /* A later foreground read reports Gateway failure normally. */ }
+    }, Math.max(CATALOG_REFRESH_QUIET_MS, this.nextCatalogRefreshAt - this.monotonicNow()))
+    this.catalogRefresh.unref()
+  }
+
+  invalidateSync(): void {
+    this.syncAfterEpoch = this.epoch
+    this.markCatalogDirty()
+  }
+
   invalidate(): void {
+    this.invalidateSync()
     this.minValidEpoch = ++this.epoch
     this.cached.clear()
     this.inFlight.clear()
+    this.latestScan.clear()
   }
 
   async close(): Promise<void> {
     if (this.closed) return
     this.closed = true
+    if (this.catalogRefresh !== undefined) clearTimeout(this.catalogRefresh)
+    this.catalogRefresh = undefined
+    this.catalogSnapshots.clear()
     const closeError = new DOMException('The session list cache is closed.', 'AbortError')
     for (const scan of this.activeScans) {
       if (scan.timer !== undefined) {
@@ -616,6 +834,7 @@ export class HostSessionListCache {
     }
     this.activeScans.clear()
     this.invalidate()
+    this.revisions.clear()
     if (!this.lifetime.signal.aborted) {
       this.lifetime.abort(closeError)
     }
@@ -625,11 +844,68 @@ export class HostSessionListCache {
     await peer?.dispose?.().catch(() => undefined)
   }
 
+  private versionedResult(
+    result: TypertRpcResult,
+    scannedCount: number,
+    key: DefaultSessionListPayloadKey,
+    peer: SessionListPeer,
+    request: SessionListSyncRequest,
+    ownedRows: boolean,
+  ): TypertRpcResult {
+    if (!isCompleteSessionListResult(result, scannedCount)) return result
+    if (result.ok !== true || !isRecord(result.value) || !Array.isArray(result.value.items)) return result
+    const items = result.value.items as unknown[]
+    let rows = ownedRows ? this.catalogFingerprints.get(result) : undefined
+    if (rows === undefined) {
+      rows = new Map<string, string>()
+      for (const item of items) {
+        if (!isRecord(item) || typeof item.sessionId !== 'string') return result
+        try {
+          let fingerprint = ownedRows ? this.rowFingerprints.get(item) : undefined
+          if (fingerprint === undefined) {
+            fingerprint = createHash('sha256').update(JSON.stringify(item)).digest('base64url')
+            if (ownedRows) this.rowFingerprints.set(item, fingerprint)
+          }
+          rows.set(item.sessionId, fingerprint)
+        } catch {
+          return result
+        }
+      }
+      if (ownedRows) this.catalogFingerprints.set(result, rows)
+    }
+    const scope = `${peer.identity}:${key}`
+    const now = this.monotonicNow()
+    for (const [id, entry] of this.revisions) {
+      if (entry.expiresAt <= now) this.revisions.delete(id)
+    }
+    const base = request.revision
+    const previous = base === undefined ? undefined : this.revisions.get(base)
+    const delta = previous?.scope === scope
+      ? previous.rows === rows ? { items: [], removed: [], positions: [] } : diffRows(previous.rows, rows, items)
+      : undefined
+    const unchanged = delta !== undefined && delta.items.length === 0 && delta.removed.length === 0
+    const revision = unchanged ? base! : randomUUID()
+    if (unchanged) this.revisions.delete(revision)
+    this.revisions.set(revision, { scope, expiresAt: now + REVISION_TTL_MS, rows })
+    if (this.revisions.size > MAX_REVISIONS) {
+      const oldest = this.revisions.keys().next().value
+      if (typeof oldest === 'string') this.revisions.delete(oldest)
+    }
+    const snapshot = { items, listSync: { revision, count: rows.size } }
+    if (delta === undefined || base === undefined) return { ok: true, value: snapshot }
+    const listSync = { ...snapshot.listSync, base, removed: delta.removed, positions: delta.positions }
+    const changes = { items: delta.items, listSync }
+    const worthSending = unchanged
+      || Buffer.byteLength(JSON.stringify(changes), 'utf8') < Buffer.byteLength(JSON.stringify(snapshot), 'utf8')
+    return { ok: true, value: worthSending ? changes : snapshot }
+  }
+
   private projectOutcome(
     outcome: SessionListScanOutcome,
     archivedFilter: SessionListArchivedFilter,
+    archive?: { archivedIds?: readonly string[] },
   ): SessionListProjectionEntry {
-    const archivedSessionIds = readArchivedSessionIdsSafe(this.readArchivedSessionIds)
+    const archivedSessionIds = archive === undefined ? readArchivedSessionIdsSafe(this.readArchivedSessionIds) : archive.archivedIds
     const projectionKey = archivedSessionIds === undefined
       ? `${archivedFilter}:undefined`
       : `${archivedFilter}:${archivedSessionIds.length}:${archivedSessionIds.join('\u0000')}`
@@ -717,6 +993,7 @@ export class HostSessionListCache {
     const controller = new AbortController()
     const scanSignal = AbortSignal.any([this.lifetime.signal, controller.signal])
     const scanStartedAt = this.monotonicNow()
+    const catalogGeneration = this.catalogGeneration
     const scan: InFlightSessionListScan = {
       key,
       epoch: scanEpoch,
@@ -727,6 +1004,9 @@ export class HostSessionListCache {
       promise: Promise.resolve() as unknown as Promise<SessionListScanOutcome>,
     }
     this.activeScans.add(scan)
+    // An upsert arriving during this scan must not promote an older cut past it.
+    this.catalogSnapshots.delete(key)
+    this.latestScan.set(key, scanEpoch)
     this.armScanTimer(scan, this.scanTimeoutMs)
     scan.promise = (async (): Promise<SessionListScanOutcome> => {
       const rawResult = await gateway.dispatch('session/list', payload, scanSignal)
@@ -742,11 +1022,23 @@ export class HostSessionListCache {
         scanDurationMs,
         projections: new Map(),
       }
-      if (!this.closed && rawResult.ok === true && scanEpoch > this.minValidEpoch && this.ttlMs > 0) {
+      if (!this.closed && !scan.timedOut && isCompleteSessionListResult(rawResult, scannedCount)
+        && scanEpoch > this.minValidEpoch && scanEpoch === this.latestScan.get(key) && this.ttlMs > 0) {
+        const completedAt = this.monotonicNow()
         this.cached.set(key, {
           ...outcome,
           expiresAt: this.now() + this.ttlMs,
+          epoch: scanEpoch,
+          completedAt,
+          catalogGeneration,
         })
+        if (key === '_request' && this.catalogTracking && completedAt < this.keepCatalogWarmUntil
+          && catalogGeneration === this.catalogGeneration && scanEpoch > this.syncAfterEpoch
+          && scannedCount <= SESSION_LIST_ROW_BUDGET && completedAt - scanStartedAt < CATALOG_REVALIDATE_MS) {
+          const archiveRegistryAvailable = readArchivedSessionIdsSafe(this.readArchivedSessionIds) !== undefined
+          const snapshot = makeCatalogSnapshot(outcome, scanEpoch, scanStartedAt, archiveRegistryAvailable)
+          if (snapshot !== undefined) this.catalogSnapshots.set(key, snapshot)
+        }
       }
       return outcome
     })().finally(() => {
@@ -763,6 +1055,119 @@ export class HostSessionListCache {
     this.inFlight.set(key, scan)
     return scan
   }
+}
+
+type CatalogSummary = Record<string, unknown> & {
+  sessionId: string
+  updatedAt: number
+  projections: { asOfSeq: number }
+}
+
+function readCatalogSummary(input: unknown): CatalogSummary | undefined {
+  if (!isRecord(input) || typeof input.sessionId !== 'string' || !input.sessionId || input.sessionId.length > 512
+    || typeof input.updatedAt !== 'number' || !Number.isSafeInteger(input.updatedAt) || input.updatedAt < 0
+    || input.formatStatus !== 'current' || typeof input.blank !== 'boolean' || typeof input.running !== 'boolean'
+    || typeof input.agentAvailable !== 'boolean' || !isRecord(input.projections) || input.projections.kind !== 'sequenced'
+    || !Number.isSafeInteger(input.projections.asOfSeq) || !isRecord(input.projections.values)) return undefined
+  return input as CatalogSummary
+}
+
+function makeCatalogSnapshot(outcome: SessionListScanOutcome, epoch: number, validatedAt: number, archiveRegistryAvailable: boolean): SessionListCatalogSnapshot | undefined {
+  try {
+    // Gateway projection objects may be borrowed from live cells. Do not retain mutable values as an authoritative cut.
+    const json = JSON.stringify(outcome.sanitizedResult)
+    const bytes = Buffer.byteLength(json, 'utf8')
+    if (bytes > MAX_CATALOG_SNAPSHOT_BYTES) return undefined
+    const sanitizedResult = JSON.parse(json) as TypertRpcResult
+    return { outcome: { ...outcome, sanitizedResult, projections: new Map(), ownedRows: true }, epoch, validatedAt, bytes, archiveRegistryAvailable }
+  } catch { return undefined }
+}
+
+function patchCatalogSnapshot(
+  snapshot: SessionListCatalogSnapshot,
+  row: NonNullable<ReturnType<typeof readCatalogSummary>>,
+  epoch: number,
+): SessionListCatalogSnapshot | undefined {
+  const rows = extractSessionRows(snapshot.outcome.sanitizedResult)
+  const index = rows.findIndex(item => isRecord(item) && item.sessionId === row.sessionId)
+  const previous = rows[index]
+  const previousTime = previous === undefined ? undefined : updatedAtOf(previous)
+  const previousProjections = isRecord(previous) && isRecord(previous.projections) ? previous.projections : undefined
+  // Without the native corpus order we cannot place a new row in a recency tie. Also rescan on a projection rollback.
+  if ((previousProjections?.kind === 'sequenced' && typeof previousProjections.asOfSeq === 'number'
+    && previousProjections.asOfSeq > row.projections.asOfSeq)
+    || (previousTime !== row.updatedAt && rows.some(item => updatedAtOf(item) === row.updatedAt))
+    || (index < 0 && rows.length >= SESSION_LIST_ROW_BUDGET)) return undefined
+
+  try {
+    const json = JSON.stringify(withSessionRowTitle(filterSessionProjections(row)))
+    const bytes = snapshot.bytes + Buffer.byteLength(json, 'utf8')
+      - (previous === undefined ? -1 : Buffer.byteLength(JSON.stringify(previous), 'utf8'))
+    if (bytes > MAX_CATALOG_SNAPSHOT_BYTES) return undefined
+    const patched = rows.slice()
+    const owned: unknown = JSON.parse(json)
+    if (index < 0) patched.push(owned)
+    else patched[index] = owned
+    if (previousTime !== row.updatedAt) patched.sort((a, b) => updatedAtOf(b) - updatedAtOf(a))
+    return {
+      ...snapshot, epoch, bytes,
+      outcome: {
+        sanitizedResult: { ok: true, value: { items: patched } },
+        // A display/sync snapshot is never used as workspace authority.
+        workspaceRoots: new Map(),
+        scannedCount: patched.length,
+        scanDurationMs: 0,
+        projections: new Map(),
+        ownedRows: true,
+      },
+    }
+  } catch { return undefined }
+}
+
+function diffRows(
+  previous: Map<string, string>,
+  current: Map<string, string>,
+  items: unknown[],
+): { items: unknown[]; removed: string[]; positions: number[] } {
+  const removed = [...previous.keys()].filter(id => !current.has(id))
+  const oldPositions = new Map([...previous.keys()].map((id, index) => [id, index]))
+  // The client reinserts every row in `items` and preserves the relative order
+  // of the remaining rows. Keep the longest in-order subsequence of unchanged rows;
+  // a moved row then costs one ordinary upsert rather than a full snapshot.
+  const tails: number[] = []
+  const candidates: { old: number; at: number; predecessor: number | undefined }[] = []
+  let at = 0
+  for (const [id, fingerprint] of current) {
+    const old = oldPositions.get(id)
+    if (old !== undefined && previous.get(id) === fingerprint) {
+      let low = 0
+      let high = tails.length
+      while (low < high) {
+        const mid = (low + high) >>> 1
+        if (candidates[tails[mid]!]!.old < old) low = mid + 1
+        else high = mid
+      }
+      const index = candidates.length
+      candidates.push({ old, at, predecessor: tails[low - 1] })
+      tails[low] = index
+    }
+    at += 1
+  }
+  const kept = new Set<number>()
+  for (let index = tails.at(-1); index !== undefined;) {
+    const row = candidates[index]!
+    kept.add(row.at)
+    index = row.predecessor
+  }
+  const changed: unknown[] = []
+  const positions: number[] = []
+  for (let position = 0; position < items.length; position++) {
+    if (!kept.has(position)) {
+      changed.push(items[position])
+      positions.push(position)
+    }
+  }
+  return { items: changed, removed, positions }
 }
 
 function buildWorkspaceRoots(rows: readonly unknown[]): Map<string, string> {

@@ -706,6 +706,8 @@ export const harnessCapabilityValues = [
   'remote.compaction.async.v1',
   'remote.session.events.v1',
   'remote.session.list.archive-filter.v1',
+  'remote.session.list.delta.v1',
+  'remote.session.projection.reuse.v1',
   'workspace.upload.v1',
   'workspace.upload.binary.v1',
   'harness.api.v1',
@@ -945,6 +947,8 @@ export interface HarnessRemoteCallParams {
   payload: unknown
   /** Optional archive filter for `session/list` when Host advertises `remote.session.list.archive-filter.v1`. */
   archivedFilter?: SessionListArchivedFilter
+  /** Optional revision baseline for Host-side incremental `session/list` responses. */
+  listSync?: SessionListSyncRequest
 }
 
 export interface HarnessRemoteStreamOpenParams {
@@ -993,8 +997,29 @@ export interface HarnessRemoteStreamClosedData {
 export const REMOTE_COMPACTION_CAPABILITY = 'remote.compaction.async.v1'
 export const REMOTE_SESSION_EVENTS_CAPABILITY = 'remote.session.events.v1'
 export const REMOTE_SESSION_LIST_ARCHIVE_FILTER_CAPABILITY = 'remote.session.list.archive-filter.v1'
+export const REMOTE_SESSION_LIST_DELTA_CAPABILITY = 'remote.session.list.delta.v1'
+export const REMOTE_SESSION_PROJECTION_REUSE_CAPABILITY = 'remote.session.projection.reuse.v1'
+export const projectionV1Schema = z.object({
+  activationOnly: z.literal(true).optional(),
+  gzip: z.literal(true).optional(),
+  sessionId: z.string().min(1).max(4096).optional(),
+  known: z.object({
+    asOfSeq: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    digest: z.string().regex(/^[a-f0-9]{64}$/u),
+  }).strict().optional(),
+}).strict()
+export type ProjectionV1Request = z.infer<typeof projectionV1Schema>
 export const sessionListArchivedFilters = ['active', 'archived', 'all'] as const
 export type SessionListArchivedFilter = typeof sessionListArchivedFilters[number]
+
+/** Client baseline token for the Host-side `session/list` delta response. */
+export interface SessionListSyncRequest {
+  revision?: string
+}
+
+export const sessionListSyncSchema = z.object({
+  revision: z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u).optional(),
+}).strict()
 
 /** Operation states visible to Remote clients. */
 export type RemoteCompactionState =

@@ -48,6 +48,10 @@ Harness 仅使用官方 Typert invoke、stream、`$events` / `$events/result`；
 Plugin 仅负责认证、方法过滤、RPC 关联、流生命周期和传输，不读取 Harness 内部 SessionStore 或重建业务模型。
 
 - Unary、respond、stream open/close 进入对应固定 allowlist；问答限 `userQuestions/answer|attachWait|watchTimeout|holdTimeout`（断线释放 claim 和倒计时订阅），Computer Use 限会话应用、图标及预览和动画能力查询；`session/list` 超 2,048 行时 Host 只留最新根会话并提升 `projections.values.title`，Client 先过滤再截断。
+- 版本化列表可短时复用本次认证后完成、未失效的官方扫描。若 Host 本地控制观察已有基线，完整的有界快照可跨同身份重连复用；完整本机摘要可合并单行，活跃注册移除不是持久化删除，无法安全合并的事件使快照失效并按近期访问限速后台重验。观察中断、全量快照过期或版本不匹配均回到官方读取。主机内存快照不是工作区权限来源，不在磁盘保存新状态。
+- 连接开始的有界诊断窗口只统计被通道接收的编码应用消息字节，按列表、正文、控制流、工作区、其他请求和分块区分；细粒度日志只记计数、模式和耗时，不记正文、标识值或完整请求。Host 字节不含后续分帧、加密封装、网络重传和手机自身其他连接，不能当作网卡流量。
+- `sessionTiming` 区分列表、单取投影、控制首帧、正文首帧与专用激活回执。`maxRpcMs` 取请求到处理完成（流为首帧准备发送），`maxQueueMs` 取交给通道到队列实际出队，`maxChannelMs` 取交给通道到发送 Promise 完成，均非手机到达时间。`projectionBytes` 统计实际发送的 values 原始 JSON 字节，`gzipBase64Bytes` 为压缩文本字节，复用项单独计数；`recordBytes` 统计首帧记录数组，最大字段仅输出固定名称或 `other`。
+- 仅在 `DSH_REMOTE_TIMING=1` 时，连接诊断窗口另记录 `host session first frame`：按固定类别报告上游开流、上游首项、编码准备、通道提交与实际出队样本。`encodedBytes` 对应本次编码应用消息；分块时是传输描述而非正文。手机端可按类别、时间窗和字节数对照，不依赖两端时钟同步或记录会话标识。
 - 除 DS Bot 的固定接口外，第三方插件默认不授权。Host 本机的「第三方插件授权」按包合并可核实的 Typert 直接一元方法、Connection Fetch 与 WebServer 精确路由。Typert 生成的端点 ID、Host 包的方法声明和 Gateway 实际服务提供者的 Loader 包名必须一致。开关保存包名和当时列出的精确端点（`remoteRpcPluginGrants`），每次调用前复核归属。新增方法需再次授权，归属失效时暂停调用，已卸载插件仍可撤销授权。
 - 已有手动 `remoteRpcAllowlist` 的配置保留「高级设置」供迁移。手动条目只匹配端点名。操作插件开关时一并接管或撤销匹配的手动条目。两种授权合计最多 64 个接口。手动条目只允许精确 `<namespace>/<method>`，仅适用于 unary `call`。内置命名空间、`$events*`、流、transfer 与插件管理路由始终拒绝。远程客户端不能修改授权。本机保存成功后对现有连接立即生效，非法修改被拒绝。读取非法存量配置时停用对应列表，保留其他设置供本机修正。
 - 图片 Prompt 和大 History / attachment 走已协商的有界 transfer，保持原生业务 envelope。

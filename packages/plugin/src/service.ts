@@ -1,4 +1,4 @@
-import { ACP_FORK_MESSAGE_CAPABILITY, ACP_SESSION_TOOLS_CAPABILITY, MEMBER_RELAY_UPLOAD_CAPABILITY, REMOTE_SESSION_LIST_ARCHIVE_FILTER_CAPABILITY } from '@ds-harness-remote/protocol'
+import { ACP_FORK_MESSAGE_CAPABILITY, ACP_SESSION_TOOLS_CAPABILITY, MEMBER_RELAY_UPLOAD_CAPABILITY, REMOTE_SESSION_LIST_ARCHIVE_FILTER_CAPABILITY, REMOTE_SESSION_LIST_DELTA_CAPABILITY, REMOTE_SESSION_PROJECTION_REUSE_CAPABILITY } from '@ds-harness-remote/protocol'
 import { DshWebLanPeer } from './dsh-web-lan.js'
 import { DshWebPeer, type DshWebRuntime } from './dsh-web-host.js'
 import { HostAttentionTracker } from './attention-tracker.js'
@@ -46,6 +46,7 @@ import { ServerCredentialStore, type AuthorizationReset } from './server-credent
 import type { MessageFileAttachment } from './message-file-attachment.js'
 import { dispatchCommandForHost, HarnessRemoteBridge, type ScheduleCreateService } from './harness-remote-bridge.js'
 import { HostSessionListCache, readArchivedSessionIdsSafe, type ReadArchivedSessionIds } from './session-list-cache.js'
+import { bindSessionListCatalogEvents, type SessionListCatalogEvents } from './session-list-events.js'
 import { readCompactionConfirmation, RemoteCompactionOperations } from './remote-compaction-operations.js'
 import type { PluginRouteDispatcher } from './plugin-route-bridge.js'
 import { PluginRouteBridge } from './plugin-route-bridge.js'
@@ -112,6 +113,7 @@ export class HostPluginRuntime {
   private readonly turnDiff: WorkspaceTurnDiffStore
   private readonly attention: HostAttentionTracker
   private readonly sessionListCache?: HostSessionListCache
+  private disposeSessionListEvents?: () => void
   private readonly probeCache: BackendProbeCache
   private readonly readArchivedSessionIds: ReadArchivedSessionIds
   private readonly codex: CodexRemoteDomain
@@ -151,6 +153,7 @@ export class HostPluginRuntime {
     readArchivedSessionIds?: ReadArchivedSessionIds,
     remoteSettingsEntryId?: string,
     private readonly rpcCatalog?: RemoteRpcCatalog,
+    private readonly sessionListEvents?: SessionListCatalogEvents,
   ) {
     this.terminalEnabled = config.terminal.enabled
     this.loopbackPorts = [...config.loopback.ports]
@@ -180,6 +183,8 @@ export class HostPluginRuntime {
       localGateway,
       onDigest: digest => this.serverConnection?.publishAttentionDigest(digest),
       onHarnessSessionCatalogChanged: () => this.sessionListCache?.invalidate(),
+      onHarnessCatalogObservation: ready => this.sessionListCache?.setCatalogTracking(ready && this.disposeSessionListEvents !== undefined),
+      onHarnessCatalogFrame: () => this.sessionListCache?.markCatalogDirty(),
       logger,
       turnDiff: this.turnDiff,
     })
@@ -311,6 +316,7 @@ export class HostPluginRuntime {
             () => this.remoteRpcAllowlist,
             remoteSettingsEntryId,
             botAllowed,
+            this.sessionListCache?.bindPeer(context),
           )
         : undefined
       if (codex && harnessRemote && peerGateway) {
@@ -514,6 +520,9 @@ export class HostPluginRuntime {
     } else if (this.localGateway?.supportsCarrier === true && attentionHarnessVersion === undefined) {
       attentionHarnessVersion = await readHarnessDistributionVersion()
       if (this.closed) return
+    }
+    if (this.sessionListCache !== undefined && this.sessionListEvents !== undefined && this.disposeSessionListEvents === undefined) {
+      this.disposeSessionListEvents = bindSessionListCatalogEvents(this.sessionListEvents, this.sessionListCache)
     }
     this.attention.start(attentionHarnessVersion)
     this.attention.startBotFeed()
@@ -812,6 +821,8 @@ export class HostPluginRuntime {
   async close(): Promise<void> {
     if (this.closed) return
     this.closed = true
+    this.disposeSessionListEvents?.()
+    this.disposeSessionListEvents = undefined
     if (this.acpStartImmediate !== undefined) {
       clearImmediate(this.acpStartImmediate)
       this.acpStartImmediate = undefined
@@ -927,6 +938,7 @@ export class HostPluginRuntime {
       throw new RpcError('CONNECTION_FAILED', 'Cannot verify the Host Session API.', undefined, true)
     }
     if (!result.ok && result.error.code === 'gateway/arguments-invalid') {
+      capabilities.push(REMOTE_SESSION_LIST_DELTA_CAPABILITY, REMOTE_SESSION_PROJECTION_REUSE_CAPABILITY)
       if (Array.isArray(this.readArchivedSessionIds())) {
         capabilities.push(REMOTE_SESSION_LIST_ARCHIVE_FILTER_CAPABILITY)
       }

@@ -31,6 +31,7 @@ import { SafeLogger, type LogLevel } from './logging.js'
 import { safeStartupError } from './safe-error.js'
 import { HostPluginRuntime } from './service.js'
 import { bindHarnessTaskEvents } from './attention-tracker.js'
+import type { SessionListCatalogEvents } from './session-list-events.js'
 // Cross-device model sharing: the lending side plus the borrow coordinator.
 import {
   ModelShareHost,
@@ -534,6 +535,7 @@ async function activate(
         },
         entryId,
         new RemoteRpcCatalog(ctx),
+        (rootContext(ctx)?.events ?? ctx.events) as SessionListCatalogEvents | undefined,
       )
 
       let nextClientRuntime: ClientModeRuntime | undefined

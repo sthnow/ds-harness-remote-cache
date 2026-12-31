@@ -1,6 +1,6 @@
 import { runScenarios, scenarioName } from '../../../scripts/test-scenarios.mjs'
 import { createHash, randomUUID } from 'node:crypto'
-import { once } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -279,6 +279,7 @@ describe('HostPluginRuntime multi-Client routing', () => {
       expect(dispatch).toHaveBeenCalledWith('session/list', { args: { __remoteCapabilityProbe: true } }, expect.any(AbortSignal))
       expect(missing.some(value => value.startsWith('harness.remote.'))).toBe(false)
       expect(missing).not.toContain('harness.remote.stream.transfer.v1')
+      expect(missing).not.toContain('remote.session.projection.reuse.v1')
       await expect(probeRemoteHostFeatures({ rpc: async () => ({ capabilities: missing }) } as never))
         .rejects.toMatchObject({ code: 'FEATURE_NOT_SUPPORTED' })
       expect(log.warn).toHaveBeenCalledOnce()
@@ -316,6 +317,7 @@ describe('HostPluginRuntime multi-Client routing', () => {
           expect(response).toBeDefined()
           const capabilities = ((response!.payload as RpcResponsePayload).result as { capabilities: string[] }).capabilities
           expect(capabilities.some(value => value === 'harness.remote.v1' || value === 'harness.remote.v3')).toBe(true)
+          expect(capabilities).toContain('remote.session.projection.reuse.v1')
         }
       })
       expect(readSessions).not.toHaveBeenCalled()
@@ -1419,6 +1421,91 @@ describe('HostPluginRuntime multi-Client routing', () => {
     const readOnlyPeers = peerDisposals.filter(entry => entry.interactions === 'none')
     expect(readOnlyPeers.length).toBeGreaterThanOrEqual(2)
     expect(readOnlyPeers.every(entry => entry.disposed)).toBe(true)
+  })
+
+  it('retains a same-membership version across reconnects only while the local catalog observer is ready', async () => {
+    const bus = new EventEmitter()
+    const events = { on(name: string, listener: (...args: unknown[]) => void) {
+      bus.on(name, listener)
+      return () => { bus.off(name, listener) }
+    } }
+    const control = createManualStream([{ type: 'baseline', value: { projections: {} } }])
+    const row = (sessionId: string, updatedAt: number) => ({
+      sessionId, updatedAt, formatStatus: 'current', agentAvailable: true, running: false, blank: false,
+      projections: { kind: 'sequenced', asOfSeq: 10, values: { title: `title-${sessionId}`.repeat(30) } },
+    })
+    let items = Array.from({ length: 10 }, (_, i) => row(`s${i}`, 100 - i))
+    const dispatch = vi.fn<LocalTypertGateway['dispatch']>(async (endpoint) => endpoint === 'session/list'
+      ? { ok: true, value: { items } } : { ok: true })
+    const scans = () => dispatch.mock.calls.filter(([endpoint]) => endpoint === 'session/list').length
+    const gateway = localGateway()
+    const observerGateway = { ...gateway, dispatch, open: async (endpoint: string, _payload: unknown, signal: AbortSignal) =>
+      endpoint === 'session/control' ? control.open(signal) : (async function* () { return })() }
+    const log = logger()
+    const runtime = new HostPluginRuntime(
+      config(), identities(), log, { ...gateway, createPeer: () => observerGateway },
+      undefined, undefined, undefined, undefined, // reserved, terminal, routes, schedule
+      undefined, undefined, undefined, undefined, // transfer, Web, grace, attachments
+      undefined, undefined, undefined, undefined, // model sharing, archive reader, settings, RPC catalog
+      events,
+    )
+    const baseClock = performance.now()
+    const nativeNow = performance.now.bind(performance)
+    let elapsed = 0
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => Math.max(baseClock, nativeNow()) + elapsed)
+
+    const sync = async (channel: ReturnType<typeof fakeChannel>, revision?: string) => {
+      const request = createRpcRequest('harness.remote.call', {
+        endpoint: 'session/list', payload: { args: { _request: {} } }, listSync: { ...(revision === undefined ? {} : { revision }) },
+      })
+      channel.push(request)
+      const reply = await vi.waitFor(() => {
+        const found = channel.sent().find(message => (message.type === 'rpc.response' || message.type === 'rpc.error')
+          && (message.payload as RpcResponsePayload | RpcErrorPayload).requestId === request.id)
+        expect(found).toBeDefined()
+        return found!
+      })
+      expect(reply.type).toBe('rpc.response')
+      return (reply.payload as RpcResponsePayload).result as { value: { items: unknown[]; listSync: { revision: string; base?: string } } }
+    }
+
+    try {
+      ;(runtime as unknown as { harnessVersion: string }).harnessVersion = '0.3.0-rc.3'
+      await runtime.start()
+      await vi.waitFor(() => expect(control.isOpened()).toBe(true))
+      const phone = fakeChannel('catalog-phone-1', 'client-phone')
+      await runtime.acceptAuthenticatedPeer(phone)
+      const first = (await sync(phone)).value
+      expect(first.items).toHaveLength(10)
+      expect(scans()).toBe(1)
+      await runtime.connections.closeConnection('catalog-phone-1')
+
+      elapsed += 45_000
+      const changed = row('s9', 120)
+      items = [changed, ...items.slice(0, -1)]
+      bus.emit('api-session/added', changed)
+      const reconnected = fakeChannel('catalog-phone-2', 'client-phone')
+      reconnected.sendEncoded = message => reconnected.send(message)
+      await runtime.acceptAuthenticatedPeer(reconnected)
+      const second = (await sync(reconnected, first.listSync.revision)).value
+      expect(scans()).toBe(1)
+      expect(second).toMatchObject({ items: [changed], listSync: { base: first.listSync.revision, positions: [0] } })
+
+      // Once the control stream closes, only another authoritative list may be used.
+      control.end()
+      await new Promise<void>(resolve => setImmediate(resolve))
+      const third = (await sync(reconnected, second.listSync.revision)).value
+      expect(scans()).toBe(2)
+      expect(third).toMatchObject({ items: [], listSync: { count: 10, revision: second.listSync.revision } })
+      await runtime.connections.closeConnection('catalog-phone-2')
+      expect(log.info).toHaveBeenCalledWith('host remote traffic summary', expect.objectContaining({
+        listTiming: expect.objectContaining({ eventSnapshotReads: 1, scanReads: 1 }),
+      }))
+    } finally {
+      clock.mockRestore()
+      await runtime.close()
+      expect(bus.eventNames()).toEqual([])
+    }
   })
 
   it('advertises remote.session.list.archive-filter.v1 only when archivedSessionIds reader returns an array, defaults omitted archivedFilter to all across Relay and LAN for legacy clients, and shares one Host scan', async () => {

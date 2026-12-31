@@ -1,4 +1,6 @@
 import { runScenarios, scenarioName } from '../../../scripts/test-scenarios.mjs'
+import { createHash, randomBytes } from 'node:crypto'
+import { gunzipSync } from 'node:zlib'
 import { describe, expect, it, vi } from 'vitest'
 import { mkdir, mkdtemp, open, readFile, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
@@ -13,6 +15,121 @@ import type { RemoteClientCore } from '@ds-harness-remote/client-core'
 import type { LocalTypertGateway } from '../src/typert-gateway-contract.js'
 import { createRpcRequest, decodeMessage, encodeMessage, HARNESS_API_TRANSFER_CHUNK_BYTES, MAX_SECURE_MESSAGE_BYTES, type RpcMethod, type RpcResponsePayload } from '@ds-harness-remote/protocol'
 import { createWorkspaceFixture } from './workspace-fixture.js'
+
+describe('negotiated remote projection reuse', () => {
+  const request = { address: { kind: 'session', sessionId: 's' }, assistantStream: true, maxMessages: 500 }
+  const values = Object.assign(Object.create(null), { timeline: ['消息😀', 1.5], title: 'local' })
+  const projections = { kind: 'sequenced', asOfSeq: 9, values }
+  const token = { asOfSeq: 9, digest: createHash('sha256').update(JSON.stringify(values)).digest('hex') }
+  const snapshot = { type: 'snapshot', cursor: 9, header: { id: 's' }, projections, records: [], assistantStream: { revision: 3 } }
+  async function stream(first: unknown, projectionV1: unknown, args: unknown = { request }, endpoint = 'session/follow') {
+    const next = { type: 'projection', value: first }
+    const open = vi.fn(async () => (async function* () { yield first; yield next })())
+    const publish = vi.fn(async (_event: string, _data: unknown) => undefined)
+    const bridge = new HarnessRemoteBridge(gateway({ open }), publish)
+    const payload = { args, ...(projectionV1 === undefined ? {} : { projectionV1 }) }
+    await bridge.openStream({ streamId: 'stream', endpoint, payload })
+    await vi.waitFor(() => expect(publish).toHaveBeenCalledWith('harness.remote.stream.closed', { streamId: 'stream', reason: 'completed' }))
+    expect(open).toHaveBeenCalledWith(endpoint, { args }, expect.any(AbortSignal))
+    expect(publish).toHaveBeenNthCalledWith(2, 'harness.remote.frame', { streamId: 'stream', hasValue: true, value: next })
+    return (publish.mock.calls[0]![1] as { value: unknown }).value
+  }
+
+  it('returns the exact fingerprint and omits only a matching projection on the first frame', async () => {
+    expect(await stream(snapshot, {})).toEqual({ ...snapshot, projectionV1: token })
+    const { projections: _omitted, ...rest } = snapshot
+    expect(await stream(snapshot, { known: token })).toEqual({ ...rest, projectionV1: { ...token, reuse: true } })
+    expect(snapshot.projections).toBe(projections)
+  })
+
+  it.each([
+    { name: 'legacy', frame: snapshot, options: undefined },
+    { name: 'wrong session', frame: { ...snapshot, header: { id: 'other' } }, options: { known: token } },
+    { name: 'inconsistent header', frame: { ...snapshot, header: { id: 's', sessionId: 'other' } }, options: { known: token } },
+    { name: 'cursor mismatch', frame: { ...snapshot, cursor: 10 }, options: { known: token } },
+    { name: 'new sequence', frame: { ...snapshot, cursor: 10, projections: { ...projections, asOfSeq: 10 } }, options: { known: token } },
+    { name: 'new content', frame: { ...snapshot, projections: { ...projections, values: { ...values, title: 'new' } } }, options: { known: token } },
+    { name: 'unsequenced', frame: { ...snapshot, projections: { ...projections, kind: 'unsequenced' } }, options: { known: token } },
+    { name: 'invalid digest', frame: snapshot, options: { known: { ...token, digest: 'a'.repeat(63) } } },
+    { name: 'invalid sequence', frame: snapshot, options: { known: { ...token, asOfSeq: 2 ** 53 } } },
+  ])('retains complete values for $name', async ({ frame, options }) => {
+    const result = await stream(frame, options)
+    expect(result).toMatchObject(frame)
+    if (!options) expect(result).toEqual(frame)
+  })
+
+  it('returns an activation receipt only for a matching dedicated request without closing the stream', async () => {
+    const activation = { address: request.address, activate: true, maxMessages: 1 }
+    const option = { activationOnly: true }
+    expect(await stream(snapshot, option, { request: activation })).toEqual({ type: 'snapshot', header: { id: 's' }, projectionV1: option })
+    expect(await stream(snapshot, option, { request: { ...activation, activate: false } })).toMatchObject(snapshot)
+    expect(await stream(snapshot, option, { request })).toMatchObject(snapshot)
+    const foreign = { ...snapshot, header: { id: 'elsewhere' } }
+    expect(await stream(foreign, option, { request: activation })).toEqual(foreign)
+    const conflicting = { ...snapshot, header: { id: 's', sessionId: 'elsewhere' } }
+    expect(await stream(conflicting, option, { request: activation })).toEqual(conflicting)
+  })
+
+  it('does not convert failed activation into a receipt', async () => {
+    const publish = vi.fn(async () => undefined)
+    const bridge = new HarnessRemoteBridge(gateway({ open: async () => { throw new Error('denied') } }), publish)
+    await expect(bridge.openStream({ streamId: 'denied', endpoint: 'session/follow', payload: {
+      args: { request: { address: request.address, activate: true, maxMessages: 1 } }, projectionV1: { activationOnly: true },
+    } })).rejects.toThrow('denied')
+    expect(publish).not.toHaveBeenCalled()
+  })
+
+  it('compresses only the negotiated values when smaller and prefers reuse over gzip', async () => {
+    const large = { ...projections, values: { timeline: '汉'.repeat(12_000) } }
+    const frame = { ...snapshot, projections: large }
+    const original = Buffer.from(JSON.stringify(large.values))
+    const known = { asOfSeq: 9, digest: createHash('sha256').update(original).digest('hex') }
+    const result = await stream(frame, { gzip: true }) as { projectionV1: { gzipBase64: string } }
+    expect(result).toMatchObject({ projections: { ...large, values: {} }, projectionV1: { ...known, rawBytes: original.length } })
+    expect(result.projectionV1.gzipBase64.length).toBeLessThan(original.length)
+    expect(gunzipSync(Buffer.from(result.projectionV1.gzipBase64, 'base64'))).toEqual(original)
+    expect(await stream(frame, { gzip: true, known })).toMatchObject({ projectionV1: { ...known, reuse: true } })
+    expect(await stream(frame, {})).toMatchObject(frame)
+    expect(await stream(frame, undefined)).toEqual(frame)
+    expect(await stream(snapshot, { gzip: true })).toMatchObject(snapshot)
+  })
+
+  it('marks individual control blocks and reuses only the requested session', async () => {
+    const baseline = { type: 'baseline', value: { projections: { s: projections, other: projections }, jobs: {} } }
+    const result = await stream(baseline, { gzip: true, known: token, sessionId: 's' }, {}, 'session/control')
+    expect(result).toEqual({ ...baseline, value: { jobs: {}, projections: {
+      s: { ...projections, values: {}, projectionV1: { ...token, reuse: true } },
+      other: { ...projections, projectionV1: token },
+    } } })
+    expect(await stream(baseline, undefined, {}, 'session/control')).toEqual(baseline)
+  })
+
+  it('keeps non-beneficial, oversized and unsequenced values intact', async () => {
+    for (const timeline of [randomBytes(32_768).toString('base64'), 'x'.repeat(4 * 1024 * 1024)]) {
+      const large = { ...projections, values: { timeline } }
+      // A >4 MiB inline frame is rejected by the existing transport limit; inspect the unary result before transport framing.
+      const bridge = new HarnessRemoteBridge(gateway({ dispatch: async () => ({ ok: true, value: large }) }), async () => undefined)
+      const result = await bridge.call({ endpoint: 'session/projections', payload: { args: { request: { sessionId: 's' } }, projectionV1: { gzip: true } } })
+      expect(result).toMatchObject({ ok: true, value: large })
+      expect(result).not.toHaveProperty('value.projectionV1.gzipBase64')
+    }
+    const unsequenced = { ...snapshot, projections: { kind: 'unsequenced', values: { timeline: 'x'.repeat(33_000) } } }
+    expect(await stream(unsequenced, { gzip: true })).toEqual(unsequenced)
+  })
+
+  it('returns a reversible compressed unary projection without leaking extensions upstream', async () => {
+    const large = { ...projections, values: { timeline: 'a'.repeat(33_000) } }
+    const dispatch = vi.fn(async () => ({ ok: true as const, value: large }))
+    const bridge = new HarnessRemoteBridge(gateway({ dispatch }), async () => undefined)
+    const args = { request: { sessionId: 's' } }
+    const result = await bridge.call({ endpoint: 'session/projections', payload: { args, projectionV1: { gzip: true } } })
+    expect(dispatch).toHaveBeenCalledWith('session/projections', { args }, expect.any(AbortSignal))
+    expect(result).toMatchObject({ ok: true, value: { ...large, values: {}, projectionV1: { asOfSeq: 9, gzipBase64: expect.any(String) } } })
+    const value = (result as { value: { projectionV1: { gzipBase64: string } } }).value
+    expect(gunzipSync(Buffer.from(value.projectionV1.gzipBase64, 'base64')).toString()).toBe(JSON.stringify(large.values))
+    expect(await bridge.call({ endpoint: 'session/projections', payload: { args } })).toEqual({ ok: true, value: large })
+  })
+})
 
 describe('HarnessRemoteBridge', () => {
   it('resumes native session/follow before sending the opening frame over Remote', async () => {

@@ -574,6 +574,236 @@ describe('HostSessionListCache', () => {
     }
   })
 
+  it('reuses a recently completed canonical scan for listSync only while it is fresh and not invalidated', async () => {
+    let now = 10_000
+    const dispatch = vi.fn(async (): Promise<TypertRpcResult> => ({
+      ok: true,
+      value: { items: [{ sessionId: 'recent', updatedAt: 1 }] },
+    }))
+    const cache = new HostSessionListCache(gateway({ dispatch }), { now: () => now, monotonicNow: () => now })
+    const signal = new AbortController().signal
+    const payload = { args: { _request: {} } }
+    const peer = cache.bindPeer({ peerDeviceId: 'device', peerIdentityKey: 'key', membershipId: 'member' })!
+    try {
+      await cache.get(payload, signal)
+      now += 250
+      const first = await cache.sync(payload, signal, peer, {})
+      expect(dispatch).toHaveBeenCalledTimes(1)
+      expect(first).toMatchObject({ cache: 'hit', scanDurationMs: 0, returnedCount: 1 })
+      const { revision } = (first.result as { value: { listSync: { revision: string } } }).value.listSync
+
+      now += 3_000
+      const second = await cache.sync(payload, signal, peer, { revision })
+      expect(dispatch).toHaveBeenCalledTimes(2)
+      expect(second.result).toEqual({
+        ok: true, value: { items: [], listSync: { revision, count: 1, base: revision, removed: [], positions: [] } },
+      })
+
+      cache.invalidateSync()
+      await cache.sync(payload, signal, peer, { revision })
+      expect(dispatch).toHaveBeenCalledTimes(3)
+    } finally {
+      await cache.close()
+    }
+  })
+
+  it('scopes listSync revisions to the authenticated peer and falls back to a full snapshot on an unknown baseline', async () => {
+    let rows: unknown[] = Array.from({ length: 10 }, (_, index) => ({
+      sessionId: `s${index + 1}`,
+      cwd: `/repo/${index + 1}`,
+      updatedAt: index + 1,
+    }))
+    const dispatch = vi.fn(async (): Promise<TypertRpcResult> => ({
+      ok: true,
+      value: { items: rows },
+    }))
+    const cache = new HostSessionListCache(gateway({ dispatch }))
+    const peer = cache.bindPeer({ peerDeviceId: 'device-a', peerIdentityKey: 'key-a', membershipId: 'membership-a' })!
+    const otherPeer = cache.bindPeer({ peerDeviceId: 'device-b', peerIdentityKey: 'key-b', membershipId: 'membership-b' })!
+
+    try {
+      const first = await cache.sync({ args: {} }, new AbortController().signal, peer, {})
+      const firstValue = (first.result as { ok: true; value: { items: unknown[]; listSync: { revision: string } } }).value
+      expect(firstValue.items).toHaveLength(10)
+      expect(firstValue.listSync.revision).toMatch(/^[0-9a-f-]{36}$/)
+
+      const unchanged = await cache.sync(
+        { args: {} },
+        new AbortController().signal,
+        peer,
+        { revision: firstValue.listSync.revision },
+      )
+      expect(unchanged.result).toEqual({
+        ok: true,
+        value: {
+          items: [],
+          listSync: {
+            revision: firstValue.listSync.revision,
+            count: 10,
+            base: firstValue.listSync.revision,
+            removed: [],
+            positions: [],
+          },
+        },
+      })
+
+      rows = [
+        { sessionId: 's1', cwd: '/repo/one', updatedAt: 11 },
+        ...Array.from({ length: 8 }, (_, index) => ({
+          sessionId: `s${index + 3}`,
+          cwd: `/repo/${index + 3}`,
+          updatedAt: index + 3,
+        })),
+        { sessionId: 's11', cwd: '/repo/eleven', updatedAt: 12 },
+      ]
+      cache.invalidateSync()
+      const changed = await cache.sync(
+        { args: {} },
+        new AbortController().signal,
+        peer,
+        { revision: firstValue.listSync.revision },
+      )
+      const changedValue = (changed.result as { ok: true; value: { items: unknown[]; listSync: { base?: string; removed?: string[] } } }).value
+      expect(changedValue.listSync.base).toBe(firstValue.listSync.revision)
+      expect(changedValue.listSync.removed).toEqual(['s2'])
+
+      const differentPeer = await cache.sync(
+        { args: {} },
+        new AbortController().signal,
+        otherPeer,
+        { revision: firstValue.listSync.revision },
+      )
+      const differentPeerValue = (differentPeer.result as { ok: true; value: { listSync: { base?: string }; items: unknown[] } }).value
+      expect(differentPeerValue.items).toHaveLength(10)
+      expect(differentPeerValue.listSync.base).toBeUndefined()
+    } finally {
+      await cache.close()
+    }
+  })
+
+  it('keeps a monitored complete snapshot across phone reconnects and applies a full local summary without another scan', async () => {
+    let now = 10_000
+    const row = (sessionId: string, updatedAt: number) => ({
+      sessionId, updatedAt, blank: false, running: false, agentAvailable: true, formatStatus: 'current',
+      projections: { kind: 'sequenced', asOfSeq: 10, values: { title: 'a'.repeat(100) } },
+    })
+    const rows = Array.from({ length: 10 }, (_, i) => row(`s${i}`, 100 - i))
+    const dispatch = vi.fn(async (): Promise<TypertRpcResult> => ({ ok: true, value: { items: rows } }))
+    const cache = new HostSessionListCache(gateway({ dispatch }), { now: () => now, monotonicNow: () => now })
+    const signal = new AbortController().signal
+    const payload = { args: { _request: {} } }
+    const identity = { peerDeviceId: 'phone', peerIdentityKey: 'key', membershipId: 'member' }
+    try {
+      cache.setCatalogTracking(true)
+      const first = await cache.sync(payload, signal, cache.bindPeer(identity)!, {})
+      const { revision } = (first.result as { value: { listSync: { revision: string } } }).value.listSync
+      now += 60_000 // beyond both the short reuse window and the legacy TTL
+      const second = await cache.sync(payload, signal, cache.bindPeer(identity)!, { revision })
+      expect(dispatch).toHaveBeenCalledTimes(1)
+      expect(second).toMatchObject({ scanDurationMs: 0, returnedCount: 0, result: { value: { listSync: { revision, base: revision } } } })
+
+      const changed = row('s9', 120)
+      cache.observeCatalogSummary(changed)
+      const third = await cache.sync(payload, signal, cache.bindPeer(identity)!, { revision })
+      expect(dispatch).toHaveBeenCalledTimes(1)
+      expect(third.result).toMatchObject({ value: { items: [changed], listSync: { base: revision, count: 10, removed: [], positions: [0] } } })
+
+      // A summary event never extends the complete-scan freshness deadline.
+      now += 120_000
+      await cache.sync(payload, signal, cache.bindPeer(identity)!, { revision })
+      expect(dispatch).toHaveBeenCalledTimes(2)
+
+      // Losing the local observer invalidates the warm entry immediately.
+      cache.setCatalogTracking(false)
+      await cache.sync(payload, signal, cache.bindPeer(identity)!, { revision })
+      expect(dispatch).toHaveBeenCalledTimes(3)
+    } finally {
+      await cache.close()
+    }
+  })
+
+  it('returns a small ordered delta when one otherwise unchanged row moves', async () => {
+    const original = Array.from({ length: 12 }, (_, i) => ({ sessionId: `s${i}`, title: `row-${i}-`.repeat(30) }))
+    let items = original
+    const dispatch = vi.fn(async (): Promise<TypertRpcResult> => ({ ok: true, value: { items } }))
+    const cache = new HostSessionListCache(gateway({ dispatch }))
+    const peer = cache.bindPeer({ peerDeviceId: 'phone', peerIdentityKey: 'key', membershipId: 'member' })!
+    const signal = new AbortController().signal
+    const payload = { args: { _request: {} } }
+    try {
+      const initial = await cache.sync(payload, signal, peer, {})
+      const { revision } = (initial.result as { value: { listSync: { revision: string } } }).value.listSync
+      items = [original.at(-1)!, ...original.slice(0, -1)]
+      cache.invalidate()
+      const reordered = await cache.sync(payload, signal, peer, { revision })
+      expect(reordered.result).toMatchObject({
+        value: { items: [original.at(-1)], listSync: { base: revision, count: 12, removed: [], positions: [0] } },
+      })
+    } finally {
+      await cache.close()
+    }
+  })
+
+  it('reuses the snapshot of a 1,064-row catalog and sends only an empty versioned confirmation after reconnect', async () => {
+    let time = 0
+    const items = Array.from({ length: 1_064 }, (_, i) => ({
+      sessionId: `fixture-${i}`, updatedAt: 1_064 - i,
+      projections: { kind: 'cached', asOfSeq: 1, values: { title: `Conversation ${i}`, summary: 'x'.repeat(1_024) } },
+    }))
+    const dispatch = vi.fn<LocalTypertGateway['dispatch']>(async () => ({ ok: true, value: { items } }))
+    const cache = new HostSessionListCache(gateway({ dispatch }), { now: () => time, monotonicNow: () => time })
+    const identity = { peerDeviceId: 'fixture-phone', peerIdentityKey: 'fixture-key', membershipId: 'fixture-member' }
+    const signal = new AbortController().signal
+    const payload = { args: { _request: {} } }
+    try {
+      cache.setCatalogTracking(true)
+      const first = await cache.sync(payload, signal, cache.bindPeer(identity)!, {})
+      const { revision } = (first.result as { value: { listSync: { revision: string } } }).value.listSync
+      time += 45_000
+      const current = await cache.sync(payload, signal, cache.bindPeer(identity)!, { revision })
+      expect(current).toMatchObject({
+        syncFrom: 'event-snapshot', scanDurationMs: 0, returnedCount: 0,
+        result: { ok: true, value: { items: [], listSync: { revision, base: revision, count: items.length, removed: [], positions: [] } } },
+      })
+      expect(dispatch).toHaveBeenCalledTimes(1)
+      expect(Buffer.byteLength(JSON.stringify(first.result))).toBeGreaterThan(1_000_000)
+      expect(Buffer.byteLength(JSON.stringify(current.result))).toBeLessThan(256)
+
+      const other = await cache.sync(payload, signal, cache.bindPeer({ ...identity, membershipId: 'next-membership' })!, { revision })
+      expect(other).toMatchObject({ syncFrom: 'scan', returnedCount: items.length })
+      expect(other.result).not.toHaveProperty('value.listSync.base')
+      expect(dispatch).toHaveBeenCalledTimes(2)
+    } finally {
+      await cache.close()
+    }
+  })
+
+  it('never warms the next reconnect from a scan that raced an unmergeable catalog change', async () => {
+    let time = 0
+    let resolveFirst!: (value: TypertRpcResult) => void
+    const dispatch = vi.fn<LocalTypertGateway['dispatch']>()
+      .mockImplementationOnce(() => new Promise(resolve => { resolveFirst = resolve }))
+      .mockResolvedValue({ ok: true, value: { items: [{ sessionId: 'current' }] } })
+    const cache = new HostSessionListCache(gateway({ dispatch }), { now: () => time, monotonicNow: () => time })
+    const identity = { peerDeviceId: 'fixture-phone', peerIdentityKey: 'fixture-key', membershipId: 'fixture-member' }
+    const signal = new AbortController().signal
+    const payload = { args: { _request: {} } }
+    try {
+      cache.setCatalogTracking(true)
+      const read = cache.sync(payload, signal, cache.bindPeer(identity)!, {})
+      cache.markCatalogDirty()
+      resolveFirst({ ok: true, value: { items: [{ sessionId: 'previous' }] } })
+      const first = await read
+      const { revision } = (first.result as { value: { listSync: { revision: string } } }).value.listSync
+      time += 3_000
+      const next = await cache.sync(payload, signal, cache.bindPeer(identity)!, { revision })
+      expect(next).toMatchObject({ syncFrom: 'scan', result: { value: { items: [{ sessionId: 'current' }] } } })
+      expect(dispatch).toHaveBeenCalledTimes(2)
+    } finally {
+      await cache.close()
+    }
+  })
+
   it('excludes archivedSessionIds and subagent descendants for active filter while defaulting omitted archivedFilter to all (title-only archived), serving archived/all from one shared scan, and prioritizing active rows under 2048 budget', async () => {
     await runScenarios([
       {

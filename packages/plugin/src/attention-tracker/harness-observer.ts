@@ -50,6 +50,8 @@ interface HarnessObserverHost {
   observerBackoffMs: readonly number[]
   logger?: SafeLogger
   onHarnessSessionCatalogChanged?: () => void
+  onHarnessCatalogObservation?: (ready: boolean) => void
+  onHarnessCatalogFrame?: () => void
   getItems: () => ReadonlyMap<string, AttentionItem>
   updateRunningItemUpdatedAt: (key: string, updatedAt: number) => void
   hasTurnStarted: (key: string) => boolean
@@ -84,6 +86,7 @@ export class HarnessObserver {
   private readonly backoff = new CancellableBackoff()
 
   private hasControlBaseline = false
+  private catalogReady = false
   private activeHarnessEventStreams = 0
   private readonly harnessTurnFailed = new Set<string>()
   private readonly projectedHarnessQuestionIds = new Map<string, Set<string>>()
@@ -263,6 +266,7 @@ export class HarnessObserver {
         terminal = this.isTerminalHarnessError(failure.code, attempt)
       }
     } finally {
+      this.setCatalogReady(false)
       if (this.iterator === iterator) this.iterator = undefined
       if (this.controller === controller) this.controller = undefined
       controller.abort()
@@ -294,14 +298,28 @@ export class HarnessObserver {
   }
 
   private handleHarnessControlFrame(frame: unknown): void {
-    if (!isRecord(frame) || typeof frame.type !== 'string') return
+    if (!isRecord(frame) || typeof frame.type !== 'string') {
+      this.setCatalogReady(false)
+      return
+    }
     if (frame.type === 'baseline' && isRecord(frame.value) && isRecord(frame.value.projections)) {
       this.handleHarnessBaselineFrame(frame.value.projections)
+      if (this.catalogReady) this.host.onHarnessCatalogFrame?.()
+      this.setCatalogReady(true)
       return
     }
     if (frame.type === 'projection' && typeof frame.sessionId === 'string' && frame.sessionId.length > 0) {
+      this.host.onHarnessCatalogFrame?.()
       this.handleHarnessProjectionFrame(frame.sessionId, frame)
+      return
     }
+    this.setCatalogReady(false)
+  }
+
+  private setCatalogReady(ready: boolean): void {
+    if (this.catalogReady === ready) return
+    this.catalogReady = ready
+    this.host.onHarnessCatalogObservation?.(ready)
   }
 
   private handleHarnessBaselineFrame(projections: Record<string, unknown>): void {

@@ -56,6 +56,7 @@ import { safeControlLogCode as allowlistedControlLogCode, type ConnectionCloseDe
 import type { ResolvedConfig } from './config.js'
 import type { HostIdentity, IdentityStore, TrustedPeer } from './identity-store.js'
 import type { SafeLogger } from './logging.js'
+import { noteDequeued } from './remote-traffic-diagnostics.js'
 import type { AuthorizedPeerDevice, HostServerApi } from './server-api.js'
 import { ServerApiError } from './server-api.js'
 import { credentialGeneration } from './server-credentials.js'
@@ -2059,6 +2060,7 @@ export class ServerNoiseChannel implements AuthenticatedPeerChannel {
       ? 'high'
       : 'normal'
     await this.sends.run(encoded.byteLength, async () => {
+      noteDequeued(encoded)
       try {
         if (this.closed) throw new Error('secure channel is closed')
         if (this.tunnel.lease && !this.tunnel.lease.valid()) throw new Error('Control lease expired')

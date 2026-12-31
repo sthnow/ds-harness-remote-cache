@@ -1,8 +1,9 @@
 import { runScenarios } from '../../../scripts/test-scenarios.mjs'
-import { MAX_SECURE_MESSAGE_BYTES, NEGOTIATED_SECURE_MESSAGE_BYTES, createRpcRequest, createRpcResponse, type RemoteMessage } from '@ds-harness-remote/protocol'
+import { MAX_SECURE_MESSAGE_BYTES, NEGOTIATED_SECURE_MESSAGE_BYTES, createEvent, createRpcRequest, createRpcResponse, encodeMessage, type RemoteMessage } from '@ds-harness-remote/protocol'
 import { describe, expect, it, vi } from 'vitest'
 import { ConnectionController, ConnectionRejectedError } from '../src/connection-controller.js'
 import { SafeLogger } from '../src/logging.js'
+import { HarnessRemoteBridge } from '../src/harness-remote-bridge.js'
 import type { IdentityStore } from '../src/identity-store.js'
 import { RpcRouter } from '../src/rpc-router.js'
 import type { AuthenticatedPeerChannel } from '../src/types.js'
@@ -276,6 +277,268 @@ describe('ConnectionController', () => {
         code: 'RESPONSE_TOO_LARGE',
       }),
     }))
+  })
+
+  it('records accepted encoded session-list responses by baseline and response shape', async () => {
+    const logger = new SafeLogger({ warn: vi.fn(), info: vi.fn(), debug: vi.fn(), error: vi.fn() })
+    vi.spyOn(logger, 'info')
+    const responses = [
+      { items: [{ sessionId: 'session-a' }], listSync: { revision: '11111111-1111-4111-8111-111111111111', count: 1 } },
+      { items: [{ sessionId: 'session-b' }], listSync: { revision: '22222222-2222-4222-8222-222222222222', count: 1, base: '11111111-1111-4111-8111-111111111111', removed: ['session-a'], positions: [0] } },
+      { items: [], listSync: { revision: '22222222-2222-4222-8222-222222222222', count: 0, base: '22222222-2222-4222-8222-222222222222', removed: [], positions: [] } },
+    ]
+    let responseIndex = 0
+    const controller = new ConnectionController(
+      { isTrusted: () => true } as unknown as IdentityStore,
+      () => ({
+        handle: vi.fn(async () => createRpcResponse(`request-${responseIndex}`, responses[responseIndex++])),
+        closePeerStreams: vi.fn(async () => undefined),
+      } as unknown as RpcRouter),
+      logger,
+    )
+    const channel = Object.assign(fakeChannel(), { sendEncoded: vi.fn(async () => undefined) })
+    await controller.accept(channel)
+
+    channel.push(createRpcRequest('harness.remote.call', { endpoint: 'session/list', payload: { args: {} } }, 'request-0'))
+    channel.push(createRpcRequest('harness.remote.call', {
+      endpoint: 'session/list',
+      payload: { args: {} },
+      listSync: { revision: '11111111-1111-4111-8111-111111111111' },
+    }, 'request-1'))
+    channel.push(createRpcRequest('harness.remote.call', {
+      endpoint: 'session/list',
+      payload: { args: {} },
+      listSync: { revision: '22222222-2222-4222-8222-222222222222' },
+    }, 'request-2'))
+
+    await vi.waitFor(() => expect(channel.sendEncoded).toHaveBeenCalledTimes(3))
+    const encodedBytes = (channel.sendEncoded.mock.calls as unknown as Array<[RemoteMessage, Uint8Array]>).reduce((sum, [, encoded]) => sum + encoded.byteLength, 0)
+    await controller.close()
+
+    expect(logger.info).toHaveBeenCalledWith('host remote traffic summary', expect.objectContaining({
+      acceptedRpcResponses: 3,
+      responseBytes: encodedBytes,
+      sessionList: expect.objectContaining({
+        requested: 3,
+        hasBaseline: 2,
+        full: expect.objectContaining({ count: 1, rows: 1 }),
+        delta: expect.objectContaining({ count: 1, rows: 1 }),
+        unchanged: expect.objectContaining({ count: 1, rows: 0 }),
+      }),
+    }))
+  })
+
+  it('does not count an oversized response and separates the accepted rejection bytes', async () => {
+    const logger = new SafeLogger({ warn: vi.fn(), info: vi.fn(), debug: vi.fn(), error: vi.fn() })
+    vi.spyOn(logger, 'info')
+    const oversized = createRpcResponse('request-oversized', { value: 'x'.repeat(MAX_SECURE_MESSAGE_BYTES) })
+    const controller = new ConnectionController(
+      { isTrusted: () => true } as unknown as IdentityStore,
+      () => ({
+        handle: vi.fn(async () => oversized),
+        closePeerStreams: vi.fn(async () => undefined),
+      } as unknown as RpcRouter),
+      logger,
+    )
+    const channel = Object.assign(fakeChannel(), { sendEncoded: vi.fn(async () => undefined) })
+    await controller.accept(channel)
+
+    channel.push(createRpcRequest('harness.remote.call', { endpoint: 'session/history', payload: { args: {} } }, 'request-oversized'))
+    await vi.waitFor(() => expect(channel.sendEncoded).toHaveBeenCalledTimes(1))
+    const rejectionBytes = (channel.sendEncoded.mock.calls as unknown as Array<[RemoteMessage, Uint8Array]>)[0]![1].byteLength
+    await controller.close()
+
+    expect(logger.info).toHaveBeenCalledWith('host remote traffic summary', expect.objectContaining({
+      acceptedRpcResponses: 0,
+      responseBytes: 0,
+      rejectedRpcResponses: 1,
+      errorBytes: rejectionBytes,
+      oversizedResponses: 1,
+      sendFailures: 0,
+    }))
+  })
+
+  it('reuses supplied encoded bytes and only encodes unencoded sends when diagnostics can use sendEncoded', async () => {
+    const logger = new SafeLogger({ warn: vi.fn(), info: vi.fn(), debug: vi.fn(), error: vi.fn() })
+    let publish!: (message: RemoteMessage, encoded?: Uint8Array) => Promise<void>
+    const controller = new ConnectionController(
+      { isTrusted: () => true } as unknown as IdentityStore,
+      (_context, send) => {
+        publish = send
+        return { handle: vi.fn(), closePeerStreams: vi.fn(async () => undefined) } as unknown as RpcRouter
+      },
+      logger,
+    )
+    const channel = Object.assign(fakeChannel(), { sendEncoded: vi.fn(async () => undefined) })
+    await controller.accept(channel)
+    const message = createRpcResponse('request', { value: 'ok' })
+    const supplied = new Uint8Array([1, 2, 3])
+
+    await publish(message, supplied)
+    await publish(message)
+
+    expect(channel.sendEncoded).toHaveBeenNthCalledWith(1, message, supplied)
+    expect(channel.sendEncoded).toHaveBeenNthCalledWith(2, message, encodeMessage(message))
+    await controller.close()
+  })
+
+  it.each([false, true])('summarizes first frames without private data; detailed timing=%s', async detailed => {
+    vi.stubEnv('DSH_REMOTE_TIMING', detailed ? '1' : '0')
+    const info = vi.fn<(message: string) => void>()
+    const logger = new SafeLogger({ warn: vi.fn(), info, debug: vi.fn(), error: vi.fn() })
+    const values = { timeline: '隐私文字'.repeat(3000), 'private-key': 'secret-value' }
+    const projections = { asOfSeq: 9, values }
+    const records = [{ text: 'private-message' }]
+    const snapshot = { type: 'snapshot', header: { id: 'private-session' }, cursor: 9, records, projections }
+    const sendEncoded = vi.fn(async (_message: RemoteMessage, _bytes: Uint8Array) => undefined)
+    const channel = Object.assign(fakeChannel(), { sendEncoded })
+    const controller = new ConnectionController({ isTrusted: () => true } as unknown as IdentityStore, (_context, send) => {
+      const bridge = new HarnessRemoteBridge({
+        supportsCarrier: true, invoke: async () => undefined,
+        dispatch: async () => ({ ok: true, value: projections }),
+        open: async endpoint => (async function* () {
+          yield endpoint === 'session/control' ? { type: 'baseline', value: { projections: { 'private-session': projections } } } : snapshot
+          yield { type: 'event', data: 'private-live' }
+        })(),
+        failure: () => ({ code: 'gateway/internal', message: '', details: {} }),
+      }, (event, data) => send(createEvent(event, data)))
+      return new RpcRouter({ harnessRemote: bridge })
+    }, logger)
+    await controller.accept(channel)
+    try {
+      const address = { kind: 'session', sessionId: 'private-session' }
+      for (const [streamId, endpoint, payload] of [
+        ['private-control', 'session/control', { args: {}, projectionV1: { gzip: true } }],
+        ['private-follow', 'session/follow', { args: { request: { address } }, projectionV1: {} }],
+        ['private-activation', 'session/follow', { args: { request: { address, activate: true, maxMessages: 1 } }, projectionV1: { activationOnly: true } }],
+      ]) channel.push(createRpcRequest('harness.remote.stream.open', { endpoint, streamId, payload }))
+      channel.push(createRpcRequest('harness.remote.call', { endpoint: 'session/projections', payload: { args: { request: { sessionId: address.sessionId } }, projectionV1: {} } }))
+      await vi.waitFor(() => expect(sendEncoded).toHaveBeenCalledTimes(13))
+      await controller.close()
+      const summary = info.mock.calls.find(([line]) => line.includes('host remote traffic summary'))?.[0]
+      expect(summary).toBeDefined()
+      const data = JSON.parse(summary!.slice(summary!.indexOf('{')))
+      const projectionBytes = Buffer.byteLength(JSON.stringify(values))
+      const metrics = { count: 1, maxRpcMs: expect.any(Number), maxChannelMs: expect.any(Number), projectionBytes,
+        largestField: 'timeline', largestFieldBytes: Buffer.byteLength(JSON.stringify(values.timeline)) }
+      expect(data.sessionTiming).toMatchObject({
+        sessionControl: { ...metrics, gzipBase64Bytes: expect.any(Number) }, sessionProjections: metrics,
+        sessionFollow: { ...metrics, recordBytes: Buffer.byteLength(JSON.stringify(records)) },
+        sessionActivation: { count: 1, projectionBytes: 0, recordBytes: 0, maxChannelMs: expect.any(Number) },
+      })
+      expect(data.sessionTiming.sessionControl.gzipBase64Bytes).toBeGreaterThan(0)
+      const frames = info.mock.calls.filter(([line]) => line.includes('host session first frame')).map(([line]) => JSON.parse(line.slice(line.indexOf('{'))))
+      if (detailed) {
+        expect(frames).toHaveLength(3)
+        expect(frames).toEqual(expect.arrayContaining(['sessionControl', 'sessionFollow', 'sessionActivation'].map(category =>
+          expect.objectContaining({ category, encodedBytes: expect.any(Number), openMs: expect.any(Number),
+            firstItemMs: expect.any(Number), prepareUs: expect.any(Number), channelSubmitMs: expect.any(Number), chunked: false }),
+        )))
+      } else expect(frames).toHaveLength(0)
+      expect(JSON.stringify(info.mock.calls)).not.toMatch(/private-|secret-value|隐私文字|[0-9a-f]{64}/)
+    } finally { vi.unstubAllEnvs(); await controller.close() }
+  })
+
+  it('attributes accepted follow frames and their transfer reads separately from control and workspace traffic', async () => {
+    const info = vi.fn<(message: string) => void>()
+    const logger = new SafeLogger({ warn: vi.fn(), info, debug: vi.fn(), error: vi.fn() })
+    let publish!: (message: RemoteMessage, encoded?: Uint8Array) => Promise<void>
+    const sendEncoded = vi.fn(async (_message: RemoteMessage, _bytes: Uint8Array) => undefined)
+    const channel = Object.assign(fakeChannel(), { sendEncoded })
+    const controller = new ConnectionController(
+      { isTrusted: () => true } as unknown as IdentityStore,
+      (_context, send) => {
+        publish = send
+        return {
+          handle: async (request: RemoteMessage) => createRpcResponse(request.id, { ok: true }),
+          closePeerStreams: async () => undefined,
+        } as unknown as RpcRouter
+      },
+      logger,
+    )
+    await controller.accept(channel)
+    try {
+      for (const [endpoint, streamId] of [['session/follow', 'private-follow'], ['session/control', 'private-control'], ['workspace/follow', 'private-workspace']]) {
+        channel.push(createRpcRequest('harness.remote.stream.open', { endpoint, streamId }))
+      }
+      await vi.waitFor(() => expect(sendEncoded).toHaveBeenCalledTimes(3))
+      const frame = createEvent('harness.remote.frame', { streamId: 'private-follow', value: { type: 'snapshot', records: ['private-history'] } })
+      const transfer = createEvent('harness.remote.frame', { streamId: 'private-follow', transfer: { kind: 'chunked', transferId: 'private-transfer' } })
+      const control = createEvent('harness.remote.frame', { streamId: 'private-control', value: { type: 'baseline' } })
+      const workspace = createEvent('harness.remote.frame', { streamId: 'private-workspace', value: { type: 'baseline' } })
+      for (const event of [frame, transfer, control, workspace]) await publish(event)
+      channel.push(createRpcRequest('harness.remote.transfer.read', { transferId: 'private-transfer', index: 0 }))
+      await vi.waitFor(() => expect(sendEncoded).toHaveBeenCalledTimes(8))
+      await controller.close()
+      const followBytes = encodeMessage(frame).byteLength + encodeMessage(transfer).byteLength
+      const chunkBytes = sendEncoded.mock.calls[7]![1].byteLength
+      const summary = info.mock.calls.find(([line]) => line.startsWith('[ds-harness-remote] host remote traffic summary '))?.[0]
+      expect(summary).toBeDefined()
+      expect(JSON.parse(summary!.slice(summary!.indexOf('{')))).toMatchObject({
+        byCategory: expect.objectContaining({
+          sessionFollow: expect.objectContaining({ eventBytes: followBytes }),
+          sessionControl: expect.objectContaining({ eventBytes: encodeMessage(control).byteLength }),
+          filesAndFolders: expect.objectContaining({ eventBytes: encodeMessage(workspace).byteLength }),
+        }),
+        transfer: expect.objectContaining({ readChunks: 1, readBytes: chunkBytes, followReadBytes: chunkBytes }),
+      })
+      expect(JSON.stringify(info.mock.calls)).not.toMatch(/private-follow|private-history|private-transfer|private-workspace/)
+    } finally {
+      await controller.close()
+    }
+  })
+
+  it('attributes an oversized list replay to the list without counting its unsent first response', async () => {
+    const info = vi.fn<(line: string) => void>()
+    const log = new SafeLogger({ warn: vi.fn(), info, debug: vi.fn(), error: vi.fn() })
+    const logged = vi.spyOn(log, 'info')
+    const sendEncoded = vi.fn(async (_message: RemoteMessage, _bytes: Uint8Array) => undefined)
+    const channel = Object.assign(fakeChannel(), { sendEncoded, maxSecureMessageBytes: MAX_SECURE_MESSAGE_BYTES })
+    // The legacy client retries an oversized read using transfer.commit, whose RPC params do not name the endpoint.
+    const items = Array.from({ length: 100 }, (_, i) => ({ sessionId: `s${i}`, title: 'x'.repeat(45_000) }))
+    const bridge = new HarnessRemoteBridge({
+      supportsCarrier: true,
+      invoke: async () => undefined,
+      dispatch: async () => ({ ok: true, value: { items } }),
+      open: async () => (async function* () {})(),
+      failure: () => ({ code: 'gateway/internal', message: '', details: {} }),
+    }, async () => undefined)
+    const controller = new ConnectionController({ isTrusted: () => true } as unknown as IdentityStore,
+      () => new RpcRouter({ harnessRemote: bridge }), log)
+    const transferId = '00000000-0000-4000-8000-000000000001'
+    const list = {
+      endpoint: 'session/list',
+      payload: { args: { _request: {} } },
+      listSync: { revision: '11111111-1111-4111-8111-111111111111' },
+    }
+    const request = Buffer.from(JSON.stringify(list), 'utf8')
+    const rpc = async (method: Parameters<typeof createRpcRequest>[0], params: unknown) => {
+      const message = createRpcRequest(method, params)
+      channel.push(message)
+      return vi.waitFor(() => {
+        const call = sendEncoded.mock.calls.find(([response]) => (response.payload as { requestId?: string }).requestId === message.id)
+        expect(call).toBeDefined()
+        return call!
+      })
+    }
+    await controller.accept(channel)
+    try {
+      const [tooLarge] = await rpc('harness.remote.call', list)
+      expect(tooLarge).toMatchObject({ type: 'rpc.error', payload: { code: 'RESPONSE_TOO_LARGE' } })
+      await rpc('harness.remote.transfer.open', { transferId, totalBytes: request.length, totalChunks: 1 })
+      await rpc('harness.remote.transfer.chunk', { transferId, index: 0, data: request.toString('base64') })
+      const [offer, offerBytes] = await rpc('harness.remote.transfer.commit', { transferId })
+      expect(offer).toMatchObject({ payload: { result: { kind: 'chunked' } } })
+      const [, firstChunk] = await rpc('harness.remote.transfer.read', { transferId, index: 0 })
+      await controller.close()
+      expect(logged).toHaveBeenCalledWith('host remote traffic summary', expect.objectContaining({
+        oversizedResponses: 1,
+        byCategory: expect.objectContaining({ sessionList: { responseBytes: offerBytes.byteLength + firstChunk.byteLength, eventBytes: 0 } }),
+        transfer: expect.objectContaining({ listReadBytes: firstChunk.byteLength }),
+      }))
+    } finally {
+      await controller.close()
+    }
   })
 
   describe('revocation and close serialization', () => {

@@ -1238,6 +1238,8 @@ Params：
 
 当 `endpoint === "session/list"` 时，`harness.remote.call` 可选接收外层字段 `archivedFilter?: "active" | "archived" | "all"`（无论 `Relay` 还是非 `Relay` 通道，缺省时统一按 `"all"` 处理以保持旧版及第三方客户端的「全部 / 已归档」视图兼容，支持该能力的客户端默认列表应显式传 `"active"`；已归档行在 `"archived"` / `"all"` 视图中仅保留标题投影）；该字段绝不注入上游 Typert `payload`，对其他 `endpoint` 传入 `archivedFilter` 必须 fail-closed 拒绝并返回 `INVALID_MESSAGE`。
 
+维护版 Host 宣告 `remote.session.list.delta.v1` 时，客户端可在默认参数且不做归档分区的 `session/list` 调用中附带外层 `listSync: { revision?: string }`，不注入 Typert 参数。完整版本响应的 `value` 包含 `{ items, listSync: { revision, count } }`；增量响应增加 `base`、`removed` 和 `positions`，其中 `count` 是合并后的总行数，`positions` 按 `items` 的顺序给出最终位置。客户端先移除 `removed` 和本次 `items` 中的旧行，再按 `positions` 放入本次行，其余行保持基线相对顺序。纯移动可以用相同内容的行加新位置表示；无变化则返回相同 revision 和空变更。只有同一认证设备身份、成员关系和参数形态的完整基线才可复用；基线失配、过期、列表不完整或增量不划算时走现有全量或未版本化回退。复用与事件快照不改变协议字段。
+
 `workspace/create` 可在 Host 用户权限下递归创建缺失目录，独立于终端开关。Host 在写入前
 拒绝空路径、NUL、相对路径与根目录；创建和官方注册必须使用完全相同的路径（保留空格及
 符号链接路径语义）。官方注册失败时保留已创建目录，不执行递归清理。此授权只适用于
@@ -1317,6 +1319,24 @@ stream id、取消和断开清理均按 `connectionId` 隔离。
 `resumedFromSeq: sinceSeq`。无新增时 `records` 为空；原游标、投影、流式基线和分页字段保持不变。
 若没有有效锚点、事件不连续或无法使用此优化，则返回原有首帧且不设 `resumedFromSeq`。
 Client 仅在确认应答与本机缓存匹配时拼接正文；同一日志序号被重新使用时，序号本身不能验证旧正文未改写。
+
+维护版 Host 在当前连接的 `harness.transport.describe` 声明 `remote.session.projection.reuse.v1` 后，
+Client 可在 `session/follow`、`session/control` 或 `session/projections` 的 `payload` 中与 `args` 平级传 `projectionV1: {}`。
+未声明时不得发送；未选择时 Host 保持原响应。桥在上游调用前移除此扩展，仍执行原始授权和查询。
+首个 follow snapshot 的 `projectionV1` 与 `projections` 平级；control baseline 中每个 `value.projections[sessionId]`
+及单取成功响应的 `value` 在块内附 `projectionV1`。标记为 `{ asOfSeq, digest }`，其中 `digest` 为 Host 对该块
+`values` 的 `JSON.stringify` 原始顺序 UTF-8 字节计算的 64 位小写十六进制 SHA-256。Client 原样保存标记，不重新编码。
+
+- `gzip: true` 允许对 32 KiB 至 4 MiB 的原文做 gzip；仅当 Base64 比原文更短时，保留块、置 `values: {}`，
+  标记增加 `gzipBase64` 和 `rawBytes`。Client 先限长解压并核对原文长度、摘要，恢复原值后再应用。其他情况仍传原值。
+- `known: { asOfSeq, digest }` 仅用于当前连接中实际持有的相同会话基线，control 同时指定单个 `sessionId`。
+  Host 以本次权威读取重新计算，两项都相同且序号为正安全整数才可复用；follow 还要求普通会话地址、匹配 header 和 `cursor`。
+  命中优先于 gzip，标记增加 `reuse: true`；follow 省略 `projections`，control 只将对应块的 `values` 置为 `{}`。
+  其余块照常发送。Client 没有匹配基线或解析失败时不得将空值视为真实状态，应按原协议重取完整数据。
+- `activationOnly: true` 只用于普通 `session/follow` 的 `activate: true, maxMessages: 1` 且不传 `sinceSeq`、`known` 的专用请求。
+  上游首帧为匹配会话的 snapshot 时，仅返回 `{ type: 'snapshot', header: { id: sessionId }, projectionV1: { activationOnly: true } }`。
+  Client 须核对 `header.id` 与请求会话一致，收到回执后按原逻辑关闭流；该回执不替代实际订阅。
+  首帧会话不匹配时保留原帧；扩展非法或上游失败时不得伪造激活成功。
 
 Host 对每个 item 发送 `harness.remote.frame`：
 

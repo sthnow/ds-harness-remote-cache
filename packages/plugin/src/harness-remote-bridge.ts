@@ -4,7 +4,8 @@ import { tmpFileRoot } from './tmp-file-root.js'
 import { WorkspaceDownloadPeer } from './workspace-download-peer.js'
 import { workspaceUploadMaxBytes } from './workspace-transfer-limits.js'
 import { compactHistory } from './compact-history.js'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { gzipSync } from 'node:zlib'
 import { homedir } from 'node:os'
 import { lstat, realpath, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
@@ -19,6 +20,7 @@ import type {
   HarnessRemoteFrameData,
   HarnessRemoteStreamClosedData,
   HarnessRemoteStreamOpenParams,
+  ProjectionV1Request,
 } from '@ds-harness-remote/protocol'
 import {
   createEvent,
@@ -28,6 +30,8 @@ import {
   MAX_HARNESS_API_TRANSFER_BYTES,
   MAX_COMPLETE_WORKSPACE_READ_BYTES,
   MAX_SECURE_MESSAGE_BYTES,
+  projectionV1Schema,
+  sessionListSyncSchema,
   sessionListArchivedFilters,
   TRANSFER_IDLE_MS,
   type WorkspaceGitTurnOutcome,
@@ -56,9 +60,11 @@ import {
   type HostSessionListCache,
   type ReadArchivedSessionIds,
   type SessionListLookupResult,
+  type SessionListPeer,
 } from './session-list-cache.js'
 import { raceTurnStarting, type TurnDiffLifecycleObserver } from './workspace-turn-diff.js'
 import { publishWithEncoded } from './encoded-message.js'
+import { noteCompressedFields, noteHarnessTransferEndpoint, noteOpeningFrame, noteOpeningWork, noteSessionListWork } from './remote-traffic-diagnostics.js'
 
 export { filterSessionListProjections } from './session-list-cache.js'
 
@@ -84,6 +90,9 @@ const callSchema = z.object({
   payload: z.unknown(),
   archivedFilter: archivedFilterSchema.optional(),
 }).strict()
+const remoteCallSchema = callSchema.extend({
+  listSync: sessionListSyncSchema.optional(),
+})
 const streamOpenSchema = z.object({
   streamId: z.string().min(1).max(128),
   endpoint: endpointSchema,
@@ -446,6 +455,19 @@ export class HarnessRemoteBridge {
 
   private readonly terminalCarrier: TerminalCarrierCompat | undefined
 
+  private remoteTimingEnabled(): boolean {
+    return process.env.DSH_REMOTE_TIMING === '1'
+  }
+
+  private remoteTiming(phase: string, startedAt: number, fields: Record<string, unknown> = {}): void {
+    if (!this.remoteTimingEnabled()) return
+    this.logger?.debug('harness remote timing', {
+      phase,
+      durationMs: Math.round(performance.now() - startedAt),
+      ...fields,
+    })
+  }
+
   constructor(
     private readonly gateway: LocalTypertGateway,
     private readonly publish: PublishRemoteFrame,
@@ -466,6 +488,7 @@ export class HarnessRemoteBridge {
     private readonly additionalAllowedEndpoints?: () => Pick<ReadonlySet<string>, 'has'>,
     private readonly remoteSettingsEntryId?: string,
     private readonly botAllowed?: () => boolean,
+    private readonly sessionListPeer?: SessionListPeer,
   ) {
     this.terminalCarrier = usesDuplexTerminal(harnessVersion) ? new TerminalCarrierCompat(gateway) : undefined
   }
@@ -483,7 +506,14 @@ export class HarnessRemoteBridge {
   }
 
   async call(input: unknown, binaryWorkspaceRead = false, options?: { additional?: boolean }): Promise<TypertRpcResult> {
-    let params = callSchema.parse(input) as HarnessRemoteCallParams
+    const timingStartedAt = this.remoteTimingEnabled() ? performance.now() : 0
+    let params = remoteCallSchema.parse(input) as HarnessRemoteCallParams
+    if (params.listSync !== undefined
+      && (params.endpoint !== 'session/list'
+        || (params.archivedFilter !== undefined && params.archivedFilter !== 'all')
+        || !isDefaultSessionListPayload(params.payload))) {
+      throw new RpcError('INVALID_MESSAGE', 'listSync requires an unfiltered session/list request.')
+    }
     if (params.archivedFilter !== undefined && params.endpoint !== 'session/list') {
       throw new RpcError('INVALID_MESSAGE', 'archivedFilter is only supported for session/list.')
     }
@@ -554,6 +584,7 @@ export class HarnessRemoteBridge {
       params = { ...params, payload: { args } }
     }
     await this.checkPluginManagement(params.endpoint, params.payload)
+    const projection = params.endpoint === 'session/projections' ? takeProjectionV1(params) : undefined
     const reservation = params.endpoint.startsWith('terminal/') ? this.terminal.check(params.endpoint, params.payload) : undefined
     let codexResult: TypertRpcResult | undefined
     if (this.codexWorkspace !== undefined) {
@@ -654,7 +685,9 @@ export class HarnessRemoteBridge {
         : this.terminalCarrier !== undefined && (params.endpoint === 'terminal/write' || params.endpoint === 'terminal/resize')
           ? await this.terminalCarrier.call(params.endpoint, nativePayload, signal)
           : params.endpoint === 'session/list' && this.sessionListCache !== undefined && isDefaultSessionListPayload(nativePayload)
-            ? (sessionListLookup = await this.sessionListCache.get(nativePayload, signal, effectiveArchivedFilter)).result
+            ? (sessionListLookup = params.listSync !== undefined && this.sessionListPeer !== undefined
+              ? await this.sessionListCache.sync(nativePayload, signal, this.sessionListPeer, params.listSync)
+              : await this.sessionListCache.get(nativePayload, signal, effectiveArchivedFilter)).result
             : await this.dispatchWithEndpointFallback(params.endpoint, nativePayload, signal)
       if (promptSessionId !== undefined && !nativeResult.ok) {
         this.turnDiff?.onTurnEnded(promptSessionId, 'failed')
@@ -728,6 +761,7 @@ export class HarnessRemoteBridge {
           scannedCount: sessionListLookup?.scannedCount ?? countSessionListRows(result),
           returnedCount: sessionListLookup?.returnedCount ?? countSessionListRows(filteredResult),
           ok: filteredResult.ok,
+          ...(sessionListLookup?.syncFrom === undefined ? {} : { syncFrom: sessionListLookup.syncFrom, diffDurationMs: sessionListLookup.diffDurationMs }),
         }
         if (cache === 'miss' || durationMs >= 1_000) {
           this.logger?.info('harness session/list completed', logFields)
@@ -740,7 +774,16 @@ export class HarnessRemoteBridge {
         this.compactHistoryEnabled && ['session/page', 'session/events', 'session/history', 'subagent/history'].includes(params.endpoint)
           ? compactHistory(filteredResult, this.filterHistoryTools && params.endpoint !== 'session/events') : filteredResult, binaryWorkspaceRead)
       this.completeWorkspaceResponseGuard(params, wireResult)?.()
-      return reservation === undefined ? wireResult : this.terminal.result(params.endpoint, params.payload, wireResult, reservation)
+      // Shared list-cache results are not request identities. Attach timing to a fresh envelope.
+      const reply = projection !== undefined && wireResult.ok
+        ? { ...wireResult, value: projectionBlock(wireResult.value, projection.gzip) }
+        : sessionListLookup === undefined ? wireResult : { ...wireResult }
+      if (sessionListLookup !== undefined) {
+        const { syncFrom, scanDurationMs, diffDurationMs } = sessionListLookup
+        noteSessionListWork(reply, { syncFrom, scanDurationMs, diffDurationMs })
+      }
+      if (timingStartedAt !== 0) this.remoteTiming('call', timingStartedAt, { endpoint: params.endpoint, ok: wireResult.ok })
+      return reservation === undefined ? reply : this.terminal.result(params.endpoint, params.payload, reply, reservation)
     } catch (error) {
       if (promptSessionId !== undefined) {
         this.turnDiff?.onTurnEnded(promptSessionId, 'failed')
@@ -762,6 +805,7 @@ export class HarnessRemoteBridge {
         code: this.gateway.failure(error).code,
         ...(reason === undefined ? {} : { reason }),
       })
+      if (timingStartedAt !== 0) this.remoteTiming('call-failed', timingStartedAt, { endpoint: params.endpoint, ok: false })
       throw error
     } finally {
       if (dispatchedInvalidatingCall) {
@@ -884,9 +928,16 @@ export class HarnessRemoteBridge {
 
   async commitTransfer(input: unknown): Promise<HarnessApiTransferCommitResult> {
     const params = transferIdSchema.parse(input)
-    const request = this.transfers.takeIncomingRequest(params.transferId, raw => callSchema.parse(raw))
+    // A transferred replay must retain the versioned session-list marker.
+    // The normal call schema intentionally excludes optional listSync, while
+    // transfer.commit receives the same remote-call envelope as the direct
+    // route. Parse with the extended schema so large listSync responses do not
+    // silently fall back to an unversioned full list.
+    const request = this.transfers.takeIncomingRequest(params.transferId, raw => remoteCallSchema.parse(raw))
     const response = await this.call(request, false, { additional: false })
-    return this.transfers.encodeResponse(params.transferId, response, this.completeWorkspaceResponseGuard(request, response))
+    const result = this.transfers.encodeResponse(params.transferId, response, this.completeWorkspaceResponseGuard(request, response))
+    noteHarnessTransferEndpoint(result, request.endpoint)
+    return result
   }
 
   private completeWorkspaceResponseGuard(request: HarnessRemoteCallParams, response: TypertRpcResult): (() => void) | undefined {
@@ -945,6 +996,7 @@ export class HarnessRemoteBridge {
   }
 
   async openStream(input: unknown): Promise<{ opened: true; streamId: string }> {
+    const timingStartedAt = this.remoteTimingEnabled() ? performance.now() : 0
     const params = streamOpenSchema.parse(input) as HarnessRemoteStreamOpenParams
     const hive = params.endpoint === 'agentBackends/watch' ? this.hive : undefined
     if (!hive) this.assertAllowed(params.endpoint)
@@ -974,6 +1026,7 @@ export class HarnessRemoteBridge {
       throw new RpcError('RATE_LIMITED', 'Too many Harness Remote streams are open.', undefined, true)
     }
     const historyFollow = params.endpoint === 'session/follow'
+    const projection = historyFollow || params.endpoint === 'session/control' ? takeProjectionV1(params) : undefined
     const resume = historyFollow ? takeFollowResume(params.payload) : undefined
     const sessionId = historyFollow ? journalSessionId(params.payload) : undefined
     this.lifetime.signal.throwIfAborted()
@@ -1019,6 +1072,10 @@ export class HarnessRemoteBridge {
       params.endpoint === '$events',
       sessionId,
       sinceSeq,
+      timingStartedAt,
+      projection,
+      timingStartedAt !== 0 && (historyFollow || params.endpoint === 'session/control')
+        ? Math.round(performance.now() - timingStartedAt) : undefined,
     )
     return { opened: true, streamId: params.streamId }
   }
@@ -1201,6 +1258,9 @@ export class HarnessRemoteBridge {
     forwardedEvents = false,
     sessionId?: string,
     sinceSeq?: number,
+    timingStartedAt = 0,
+    projection?: ProjectionV1Request,
+    openMs?: number,
   ): Promise<void> {
     let reason: HarnessRemoteStreamClosedData['reason'] = 'completed'
     let failure: HarnessRemoteStreamClosedData['failure']
@@ -1226,8 +1286,13 @@ export class HarnessRemoteBridge {
     try {
       let eventClientId: string | undefined
       let followSessionId = sessionId
+      let firstItem = true
       for await (const item of source) {
         if (signal.aborted) break
+        const firstItemAt = firstItem && openMs !== undefined ? performance.now() : undefined
+        if (firstItem && timingStartedAt !== 0) {
+          this.remoteTiming('stream-first-item', timingStartedAt, { endpoint: historyFollow ? 'session/follow' : 'stream' })
+        }
         const value = sinceSeq !== undefined && sessionId !== undefined ? resumeFollowSnapshot(item, sessionId, sinceSeq) : item
         sinceSeq = undefined // Only the first item can be the authoritative opening cut.
         if (sessionId !== undefined) this.messageFiles.observe(sessionId, value)
@@ -1265,9 +1330,12 @@ export class HarnessRemoteBridge {
           }
           if (eventClientId && this.hive && isRecord(value) && value.type === 'waterfall'
             && await this.hive.consumeDshApproval(eventClientId, value, signal)) continue
-          if (this.sessionListCache !== undefined && isRecord(value) && value.type === 'emit'
+          if (this.sessionListCache !== undefined && !this.sessionListCache.tracksLocalCatalog && isRecord(value) && value.type === 'emit'
             && typeof value.event === 'string' && SESSION_LIST_INVALIDATING_EVENTS.has(value.event)) {
             this.sessionListCache.invalidate()
+          } else if (this.sessionListCache !== undefined && !this.sessionListCache.tracksLocalCatalog && isRecord(value) && value.type === 'emit'
+            && typeof value.event === 'string' && (value.event === 'api-session/activity' || value.event === 'api-session/error')) {
+            this.sessionListCache.invalidateSync()
           }
           if (this.forwardedEventsObserver !== undefined) {
             try {
@@ -1277,17 +1345,27 @@ export class HarnessRemoteBridge {
             }
           }
         }
+        let wireValue = historyFollow && this.compactHistoryEnabled && isCompactSnapshot(value) ? compactHistory(value, this.filterHistoryTools) : value
+        if (firstItem && projection !== undefined) {
+          wireValue = historyFollow ? followProjectionV1(wireValue, sessionId, projection) : controlProjectionV1(wireValue, projection)
+        }
+        firstItem = false
         const frame: HarnessRemoteFrameData = {
           streamId,
           hasValue: true,
-          ...(value === undefined ? {} : { value: historyFollow && this.compactHistoryEnabled && isCompactSnapshot(value) ? compactHistory(value, this.filterHistoryTools) : value }),
+          ...(wireValue === undefined ? {} : { value: wireValue }),
         }
         const eventMessage = createEvent('harness.remote.frame', frame)
         const encodedEvent = encodeMessage(eventMessage)
+        const work = firstItemAt === undefined || openMs === undefined ? undefined : {
+          openMs, firstItemMs: Math.round(firstItemAt - timingStartedAt),
+          prepareUs: Math.round((performance.now() - firstItemAt) * 1000),
+        }
         if (encodedEvent.byteLength > MAX_SECURE_MESSAGE_BYTES) {
           if (!transferFrames) throw new Error('Oversized Harness Remote frame')
-          await this.transferStreamFrame(frame, signal)
+          await this.transferStreamFrame(frame, signal, work)
         } else {
+          if (work !== undefined) noteOpeningWork(frame, work)
           await publishWithEncoded(this.publish, 'harness.remote.frame', frame, { message: eventMessage, bytes: encodedEvent })
         }
       }
@@ -1296,6 +1374,7 @@ export class HarnessRemoteBridge {
       reason = signal.aborted ? 'cancelled' : 'failed'
       if (!signal.aborted) failure = this.gateway.failure(error)
     } finally {
+      if (timingStartedAt !== 0) this.remoteTiming('stream-closed', timingStartedAt, { endpoint: historyFollow ? 'session/follow' : 'stream' })
       if (forwardedEvents) {
         signal.removeEventListener('abort', notifyClosed)
         notifyClosed()
@@ -1310,7 +1389,7 @@ export class HarnessRemoteBridge {
   }
 
   /** Keep the source paused until the Client reads and releases this exact item. */
-  private async transferStreamFrame(frame: HarnessRemoteFrameData, signal: AbortSignal): Promise<void> {
+  private async transferStreamFrame(frame: HarnessRemoteFrameData, signal: AbortSignal, work?: Parameters<typeof noteOpeningWork>[1]): Promise<void> {
     signal.throwIfAborted()
     this.transfers.prune()
     const bytes = new TextEncoder().encode(JSON.stringify(frame))
@@ -1330,10 +1409,13 @@ export class HarnessRemoteBridge {
     }, 1000)
     timer.unref()
     try {
-      await this.publish('harness.remote.frame', {
+      const offer: HarnessRemoteFrameData = {
         streamId: frame.streamId, hasValue: true,
-        transfer: { kind: 'chunked', transferId, totalBytes: bytes.byteLength, totalChunks },
-      })
+        transfer: { kind: 'chunked' as const, transferId, totalBytes: bytes.byteLength, totalChunks },
+      }
+      noteOpeningFrame(offer, frame.value)
+      if (work !== undefined) noteOpeningWork(offer, work)
+      await this.publish('harness.remote.frame', offer)
       await completed
     } finally {
       clearInterval(timer)
@@ -1655,6 +1737,72 @@ export class HarnessRemoteBridge {
     }
   }
 
+}
+
+/** Consume only the Remote envelope extension; preserve Typert's own arguments and validation. */
+function takeProjectionV1(params: { endpoint: string; payload: unknown }): ProjectionV1Request | undefined {
+  if (!isPlainRecord(params.payload) || !Object.hasOwn(params.payload, 'projectionV1')) return undefined
+  const { projectionV1, ...payload } = params.payload
+  params.payload = payload
+  const options = projectionV1Schema.safeParse(projectionV1).data
+  if (!options) return undefined
+  if (params.endpoint === 'session/control') {
+    if (options.activationOnly || Boolean(options.sessionId) !== Boolean(options.known)) return undefined
+  } else if (options.sessionId || (params.endpoint === 'session/projections' && options.known)) return undefined
+  if (options.activationOnly) {
+    const request = record(record(payload.args).request)
+    if (params.endpoint !== 'session/follow' || request.activate !== true || request.maxMessages !== 1
+      || Object.hasOwn(request, 'sinceSeq') || options.known) return undefined
+  }
+  return options
+}
+
+function followProjectionV1(value: unknown, sessionId: string | undefined, request: ProjectionV1Request): unknown {
+  if (!sessionId || !isPlainRecord(value) || value.type !== 'snapshot' || !isPlainRecord(value.header)
+    || (value.header.id ?? value.header.sessionId) !== sessionId
+    || (value.header.sessionId !== undefined && value.header.sessionId !== sessionId)) return value
+  if (request.activationOnly) return { type: 'snapshot', header: { id: sessionId }, projectionV1: { activationOnly: true } }
+  const { projections, ...rest } = value
+  const known = value.cursor === request.known?.asOfSeq ? request.known : undefined
+  const block = projectionBlock(projections, request.gzip, known)
+  if (block === projections || !isPlainRecord(block)) return value
+  const { projectionV1, ...wireProjections } = block
+  if (record(projectionV1).reuse === true) return { ...rest, projectionV1 }
+  return { ...rest, projections: wireProjections, projectionV1 }
+}
+
+function controlProjectionV1(frame: unknown, request: ProjectionV1Request): unknown {
+  if (!isPlainRecord(frame) || frame.type !== 'baseline' || !isPlainRecord(frame.value) || !isPlainRecord(frame.value.projections)) return frame
+  const projections = Object.fromEntries(Object.entries(frame.value.projections).map(([id, block]) => [
+    id, projectionBlock(block, request.gzip, id === request.sessionId ? request.known : undefined),
+  ]))
+  return { ...frame, value: { ...frame.value, projections } }
+}
+
+/** Fingerprint exactly the values carried on the wire, never a reconstruction of client state. */
+function projectionBlock(block: unknown, gzip?: true, known?: ProjectionV1Request['known']): unknown {
+  if (!isPlainRecord(block) || !isPlainRecord(block.values) || Object.hasOwn(block, 'projectionV1')
+    || (block.kind !== undefined && block.kind !== 'sequenced')) return block
+  const { asOfSeq, values } = block
+  if (typeof asOfSeq !== 'number' || !Number.isSafeInteger(asOfSeq) || asOfSeq < 0) return block
+  const json = JSON.stringify(values)
+  const digest = createHash('sha256').update(json).digest('hex')
+  const projectionV1 = { asOfSeq, digest }
+  if (known?.asOfSeq === asOfSeq && known.digest === digest) {
+    return { ...block, values: {}, projectionV1: { ...projectionV1, reuse: true } }
+  }
+  if (gzip) {
+    const rawBytes = Buffer.byteLength(json)
+    if (rawBytes >= 32 * 1024 && rawBytes <= 4 * 1024 * 1024) {
+      const gzipBase64 = gzipSync(json, { level: 1 }).toString('base64')
+      if (gzipBase64.length < rawBytes) {
+        const compressed = { ...projectionV1, gzipBase64, rawBytes }
+        noteCompressedFields(compressed, values)
+        return { ...block, values: {}, projectionV1: compressed }
+      }
+    }
+  }
+  return { ...block, projectionV1 }
 }
 
 function journalSessionId(payload: unknown): string | undefined {

@@ -70,6 +70,8 @@ interface AttentionTrackerOptions {
   localGateway?: LocalTypertGateway
   onDigest?: (digest: AttentionDigest) => void
   onHarnessSessionCatalogChanged?: () => void
+  onHarnessCatalogObservation?: (ready: boolean) => void
+  onHarnessCatalogFrame?: () => void
   logger?: SafeLogger
   now?: () => number
   tokenTtlMs?: number
@@ -176,6 +178,8 @@ export class HostAttentionTracker implements AttentionBackendObserver {
       observerBackoffMs,
       logger: options.logger,
       onHarnessSessionCatalogChanged: options.onHarnessSessionCatalogChanged,
+      onHarnessCatalogObservation: options.onHarnessCatalogObservation,
+      onHarnessCatalogFrame: options.onHarnessCatalogFrame,
       getItems: () => this.items,
       updateRunningItemUpdatedAt: (key, updatedAt) => this.updateRunningItemUpdatedAt(key, updatedAt),
       hasTurnStarted: key => this.turnStartedAt.has(key),
